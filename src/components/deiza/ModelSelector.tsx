@@ -2,7 +2,7 @@ import { useState, useRef, useEffect, useLayoutEffect } from 'react';
 import { motion, AnimatePresence } from 'framer-motion';
 import { ChevronDown, Lock, Check } from 'lucide-react';
 import { useLanguage } from '@/contexts/LanguageContext';
-import { solid5LaunchActive, liquid55Live, liquid55LaunchActive, useLiquid55Live } from '@/lib/launch';
+import { solid5LaunchActive, liquid55Live, liquid55NewActive, useLiquid55Live } from '@/lib/launch';
 import { haptic } from '@/lib/native';
 
 export type ModelKey = 'gas' | 'liquid' | 'solid' | 'liquid51' | 'fast' | 'pro' | 'ultra';
@@ -92,7 +92,7 @@ const ModelRow = ({ m, selected, hasAccess, t, onSelect }: RowProps) => (
         <span className={`font-body text-[13px] font-semibold ${selected ? 'text-foreground' : 'text-foreground/85'}`}>
           {m.name} <span className="font-medium text-foreground/60">{m.version}</span>
         </span>
-        {m.isNew && (m.key === 'liquid' ? liquid55LaunchActive() : solid5LaunchActive()) && (
+        {m.isNew && (m.key === 'liquid' ? liquid55NewActive() : solid5LaunchActive()) && (
           <span className="font-body text-[9px] font-semibold uppercase tracking-[0.12em] text-primary/80 border border-primary/30 rounded-full px-1.5 py-[1px] leading-none">
             {t('model.new')}
           </span>
