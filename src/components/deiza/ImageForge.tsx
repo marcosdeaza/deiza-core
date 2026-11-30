@@ -1,14 +1,17 @@
-import { useEffect, useRef, useState } from 'react';
-import type { CSSProperties } from 'react';
-import RoseMark from './RoseMark';
+import { useCallback, useEffect, useRef, useState } from 'react';
+import type { CSSProperties, PointerEvent as ReactPointerEvent } from 'react';
+import { Pause, Play, RotateCcw, X } from 'lucide-react';
+import RoseParticles from './RoseParticles';
 
 /**
- * image forge v1 — the frame of an image that Deiza Image is still making.
+ * image forge v2 + la oruga — the frame of an image or video that Deiza is making.
  *
- * It has the exact shape of the image that is coming (the backend fixes the aspect ratio before
- * generating) and paints it the way a diffusion model works: Deiza's pigments bloom like ink in
- * water, a pencil sketch draws itself, and the grain clears as the picture "develops". When the
- * image arrives, ChatMessage reveals it in the same box.
+ * It has the exact shape of the media that is coming (the backend fixes the aspect ratio before
+ * generating). Inside, a swarm of pigment motes spirals into the Deiza rose (rose particles v1),
+ * and while waiting the user can play "la oruga": a caterpillar that eats pigment petals. It is
+ * drawn by hand on a canvas in the Deiza palette (wine, garnet, rose, gold, cream), moves smoothly
+ * between cells, swallows (a bulge travels down the body and the eaten colour becomes a new tail
+ * segment), and now and then a golden pollen worth three appears for a few seconds.
  */
 
 const RATIOS: Record<string, number> = {
@@ -23,12 +26,938 @@ export const imageBoxStyle = (aspect?: string): CSSProperties => {
   return { aspectRatio: String(r), width: `min(100%, 28rem, calc(60vh * ${r.toFixed(4)}))` };
 };
 
-/** Static pigment ground, behind the final image while it comes into focus. */
+/** While the caterpillar game is open the frame grows so the board is comfortable to play. */
+const playBoxStyle = (aspect?: string): CSSProperties => {
+  const r = aspectValue(aspect);
+  return { aspectRatio: String(r), width: `min(100%, 38rem, calc(74vh * ${r.toFixed(4)}))` };
+};
+
+/** Wine ground under the particle swarm (both themes: the motes glow on dark). */
+export const PARTICLE_GROUND = 'rgb(28,12,16)';
+
 export const pigmentGround = (dark: boolean) => dark
   ? 'radial-gradient(60% 55% at 28% 30%, hsl(354 52% 40% / .9), transparent 70%), radial-gradient(55% 60% at 75% 70%, hsl(30 45% 52% / .55), transparent 72%), radial-gradient(50% 50% at 60% 25%, hsl(354 48% 62% / .45), transparent 70%), hsl(20 12% 9%)'
   : 'radial-gradient(60% 55% at 28% 30%, hsl(354 50% 40% / .55), transparent 70%), radial-gradient(55% 60% at 75% 70%, hsl(30 50% 60% / .55), transparent 72%), radial-gradient(50% 50% at 60% 25%, hsl(354 48% 62% / .35), transparent 70%), hsl(35 28% 92%)';
 
-const isDark = () => typeof document !== 'undefined' && document.documentElement.classList.contains('dark');
+// ─── la oruga ────────────────────────────────────────────────────────────────
+
+type Dir = 'U' | 'D' | 'L' | 'R';
+type Pt = { x: number; y: number };
+type RGB = [number, number, number];
+type Phase = 'ready' | 'run' | 'paused' | 'over';
+
+const OPPOSITE: Record<Dir, Dir> = { U: 'D', D: 'U', L: 'R', R: 'L' };
+const DELTA: Record<Dir, Pt> = { U: { x: 0, y: -1 }, D: { x: 0, y: 1 }, L: { x: -1, y: 0 }, R: { x: 1, y: 0 } };
+const BEST_KEY = 'deiza_forge_snake_best';
+
+// Same family as the rose particles.
+const WINE: RGB = [128, 30, 44];
+const GARNET: RGB = [186, 64, 80];
+const ROSE: RGB = [222, 122, 132];
+const CORAL: RGB = [214, 116, 96];
+const GOLD: RGB = [236, 184, 116];
+const CREAM: RGB = [250, 236, 224];
+const INK: RGB = [36, 11, 16];
+const PETAL_TONES: RGB[] = [GARNET, ROSE, CORAL, GARNET, ROSE, WINE];
+
+const DISPLAY_FONT = '"Playfair Display Variable", "Playfair Display", Georgia, serif';
+
+const clamp01 = (v: number) => (v < 0 ? 0 : v > 1 ? 1 : v);
+const mix = (a: RGB, b: RGB, t: number): RGB => [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, a[2] + (b[2] - a[2]) * t];
+const shade = (c: RGB, k: number): RGB => (k >= 0 ? mix(c, [255, 255, 255], k) : mix(c, [0, 0, 0], -k));
+const rgba = (c: RGB, a = 1) => `rgba(${Math.round(c[0])},${Math.round(c[1])},${Math.round(c[2])},${a})`;
+const pick = <T,>(arr: T[]) => arr[Math.floor(Math.random() * arr.length)];
+
+function gridDims(aspect?: string): { cols: number; rows: number } {
+  const r = aspectValue(aspect);
+  if (r >= 1.55) return { cols: 15, rows: 9 };
+  if (r >= 1.2) return { cols: 13, rows: 10 };
+  if (r <= 0.65) return { cols: 9, rows: 15 };
+  if (r <= 0.85) return { cols: 10, rows: 13 };
+  return { cols: 12, rows: 12 };
+}
+
+interface Food { x: number; y: number; tone: RGB; bonus: boolean; bornReal: number; bornClock: number; rot: number }
+interface Spark { x: number; y: number; vx: number; vy: number; life: number; max: number; r: number; tone: RGB }
+interface Pop { x: number; y: number; t0: number; text: string; tone: RGB }
+
+interface Game {
+  body: Pt[];
+  prev: Pt[];
+  tones: RGB[];
+  dir: Dir;
+  queue: Dir[];
+  food: Food;
+  bonus: Food | null;
+  digest: Array<{ tone: RGB; idx: number }>;
+  score: number;
+  eaten: number;
+  phase: Phase;
+  cause: 'wall' | 'self' | null;
+  clock: number;
+  real: number;
+  lastStep: number;
+  stepMs: number;
+  headAngle: number;
+  sparks: Spark[];
+  pops: Pop[];
+  hitAt: number;
+}
+
+const BONUS_MS = 6500;
+const stepFor = (score: number) => Math.max(92, 165 - score * 2.4);
+
+function freeCell(cols: number, rows: number, g: Pick<Game, 'body'> & Partial<Pick<Game, 'food' | 'bonus'>>): Pt {
+  const taken = new Set(g.body.map(p => `${p.x},${p.y}`));
+  if (g.food) taken.add(`${g.food.x},${g.food.y}`);
+  if (g.bonus) taken.add(`${g.bonus.x},${g.bonus.y}`);
+  const head = g.body[0];
+  const free: Pt[] = [];
+  const near: Pt[] = [];
+  for (let y = 0; y < rows; y++) {
+    for (let x = 0; x < cols; x++) {
+      if (taken.has(`${x},${y}`)) continue;
+      (Math.abs(x - head.x) + Math.abs(y - head.y) < 3 ? near : free).push({ x, y });
+    }
+  }
+  const pool = free.length ? free : near;
+  return pool.length ? pick(pool) : { x: 0, y: 0 };
+}
+
+function makeFood(cols: number, rows: number, g: Game | Pick<Game, 'body'>, bonus: boolean, real: number, clock: number): Food {
+  const p = freeCell(cols, rows, g);
+  return { ...p, tone: bonus ? GOLD : pick(PETAL_TONES), bonus, bornReal: real, bornClock: clock, rot: (Math.random() - 0.5) * 1.2 };
+}
+
+function newGame(cols: number, rows: number, real = 0): Game {
+  const cy = Math.floor(rows / 2);
+  const cx = Math.floor(cols / 2) - 1;
+  const body = [0, 1, 2, 3].map(i => ({ x: cx - i, y: cy }));
+  const g: Game = {
+    body,
+    prev: body.map(p => ({ ...p })),
+    tones: [CREAM, ROSE, GARNET, ROSE],
+    dir: 'R',
+    queue: [],
+    food: { x: 0, y: 0, tone: ROSE, bonus: false, bornReal: real, bornClock: 0, rot: 0 },
+    bonus: null,
+    digest: [],
+    score: 0,
+    eaten: 0,
+    phase: 'ready',
+    cause: null,
+    clock: 0,
+    real,
+    lastStep: 0,
+    stepMs: stepFor(0),
+    headAngle: 0,
+    sparks: [],
+    pops: [],
+    hitAt: -1e9,
+  };
+  g.food = makeFood(cols, rows, g, false, real, 0);
+  return g;
+}
+
+function burst(g: Game, x: number, y: number, tone: RGB, n: number, cell: number) {
+  for (let i = 0; i < n; i++) {
+    const a = Math.random() * Math.PI * 2;
+    const v = (0.03 + Math.random() * 0.09) * (cell / 22);
+    const max = 420 + Math.random() * 380;
+    g.sparks.push({
+      x, y, vx: Math.cos(a) * v, vy: Math.sin(a) * v - 0.02 * (cell / 22), life: max, max,
+      r: cell * (0.04 + Math.random() * 0.08), tone: Math.random() < 0.3 ? CREAM : tone,
+    });
+  }
+}
+
+/** A rose petal pointing up, centred on 0,0, about 2s tall. */
+function petalPath(ctx: CanvasRenderingContext2D, s: number) {
+  ctx.beginPath();
+  ctx.moveTo(0, s);
+  ctx.bezierCurveTo(-s * 1.15, s * 0.25, -s * 0.95, -s * 1.0, -s * 0.28, -s * 0.95);
+  ctx.quadraticCurveTo(0, -s * 0.72, s * 0.28, -s * 0.95);
+  ctx.bezierCurveTo(s * 0.95, -s * 1.0, s * 1.15, s * 0.25, 0, s);
+  ctx.closePath();
+}
+
+const isTyping = (t: EventTarget | null) => {
+  const el = t as HTMLElement | null;
+  return !!el && (el.tagName === 'TEXTAREA' || el.tagName === 'INPUT' || el.tagName === 'SELECT' || el.isContentEditable);
+};
+
+const KEY_DIR: Record<string, Dir> = {
+  arrowup: 'U', w: 'U', arrowdown: 'D', s: 'D', arrowleft: 'L', a: 'L', arrowright: 'R', d: 'R',
+};
+
+interface OrugaProps {
+  aspect?: string;
+  es: boolean;
+  /** What the server is doing and for how long: shown in the HUD while the game covers the frame. */
+  status: string;
+  elapsed: number;
+  /** Direction of the key that opened the game: it starts moving that way at once. */
+  initialDir?: Dir;
+  onClose: () => void;
+}
+
+const OrugaGame = ({ aspect, es, status, elapsed, initialDir, onClose }: OrugaProps) => {
+  const { cols, rows } = gridDims(aspect);
+  const canvasRef = useRef<HTMLCanvasElement>(null);
+  const sizeRef = useRef({ w: 0, h: 0, dpr: 1 });
+  const gameRef = useRef<Game>(newGame(cols, rows));
+  const swipeRef = useRef<{ x: number; y: number; id: number; moved: boolean } | null>(null);
+  const reducedMotion = useRef(typeof window !== 'undefined' && !!window.matchMedia?.('(prefers-reduced-motion: reduce)').matches);
+  const [touch] = useState(() => typeof window !== 'undefined' && !!window.matchMedia?.('(pointer: coarse)').matches);
+
+  const [phase, setPhaseState] = useState<Phase>('ready');
+  const [score, setScore] = useState(0);
+  const [best, setBest] = useState<number>(() => {
+    try { return Number(localStorage.getItem(BEST_KEY) || '0') || 0; } catch { return 0; }
+  });
+  const bestRef = useRef(best);
+  const bestAtStart = useRef(best);
+  const [record, setRecord] = useState(false);
+  const [cause, setCause] = useState<'wall' | 'self' | null>(null);
+  const [narrow, setNarrow] = useState(false);
+
+  const setPhase = useCallback((p: Phase) => {
+    gameRef.current.phase = p;
+    setPhaseState(p);
+  }, []);
+
+  const restart = useCallback(() => {
+    gameRef.current = newGame(cols, rows, gameRef.current.real);
+    bestAtStart.current = bestRef.current;
+    setScore(0);
+    setRecord(false);
+    setCause(null);
+    setPhaseState('ready');
+  }, [cols, rows]);
+
+  const steer = useCallback((next: Dir) => {
+    const g = gameRef.current;
+    if (g.phase === 'over') return;
+    if (g.phase === 'ready') {
+      if (next === OPPOSITE[g.dir]) {
+        g.body.reverse();
+        g.prev = g.body.map(p => ({ ...p }));
+      }
+      g.dir = next;
+      g.queue = [];
+      g.headAngle = Math.atan2(DELTA[next].y, DELTA[next].x);
+      // First step comes quickly so the key feels answered.
+      g.lastStep = g.clock - g.stepMs * 0.65;
+      setPhase('run');
+      return;
+    }
+    if (g.phase === 'paused') setPhase('run');
+    const planned = g.queue.length ? g.queue[g.queue.length - 1] : g.dir;
+    if (next === planned || next === OPPOSITE[planned]) return;
+    if (g.queue.length < 2) g.queue.push(next);
+  }, [setPhase]);
+
+  const togglePause = useCallback(() => {
+    const g = gameRef.current;
+    if (g.phase === 'run') setPhase('paused');
+    else if (g.phase === 'paused') setPhase('run');
+    else if (g.phase === 'ready') steer(g.dir);
+  }, [setPhase, steer]);
+
+  // Opened with an arrow key: go that way straight away.
+  useEffect(() => {
+    if (initialDir) steer(initialDir);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  // Keyboard
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (isTyping(e.target) || e.metaKey || e.ctrlKey || e.altKey) return;
+      const k = e.key.toLowerCase();
+      const g = gameRef.current;
+      if (KEY_DIR[k]) { e.preventDefault(); steer(KEY_DIR[k]); return; }
+      if (k === ' ' || k === 'enter' || k === 'p') {
+        e.preventDefault();
+        if (g.phase === 'over') { if (k !== 'p') restart(); }
+        else togglePause();
+        return;
+      }
+      if (k === 'escape') { e.preventDefault(); onClose(); }
+    };
+    window.addEventListener('keydown', onKey, { passive: false });
+    return () => window.removeEventListener('keydown', onKey);
+  }, [steer, restart, togglePause, onClose]);
+
+  // Pause when the tab goes to the background.
+  useEffect(() => {
+    const onVis = () => { if (document.hidden && gameRef.current.phase === 'run') setPhase('paused'); };
+    document.addEventListener('visibilitychange', onVis);
+    return () => document.removeEventListener('visibilitychange', onVis);
+  }, [setPhase]);
+
+  // Canvas size
+  useEffect(() => {
+    const canvas = canvasRef.current;
+    if (!canvas) return;
+    const measure = () => {
+      const rect = canvas.getBoundingClientRect();
+      const dpr = Math.min(window.devicePixelRatio || 1, 3);
+      const w = Math.max(80, Math.round(rect.width));
+      const h = Math.max(80, Math.round(rect.height));
+      sizeRef.current = { w, h, dpr };
+      setNarrow(w < 400);
+      canvas.width = Math.round(w * dpr);
+      canvas.height = Math.round(h * dpr);
+    };
+    measure();
+    const ro = new ResizeObserver(measure);
+    ro.observe(canvas);
+    return () => ro.disconnect();
+  }, []);
+
+  // Simulation + drawing
+  useEffect(() => {
+    let raf = 0;
+    let last = performance.now();
+
+    const cellSize = () => {
+      const { w, h } = sizeRef.current;
+      return Math.min(w / cols, h / rows);
+    };
+
+    const step = () => {
+      const g = gameRef.current;
+      if (g.queue.length) g.dir = g.queue.shift()!;
+      const d = DELTA[g.dir];
+      const head = { x: g.body[0].x + d.x, y: g.body[0].y + d.y };
+
+      // Swallowed petals travel one segment per step; when one reaches the tail, the body grows.
+      for (const q of g.digest) q.idx++;
+      const growAt = g.digest.findIndex(q => q.idx >= g.body.length - 1);
+      const grow = growAt >= 0;
+
+      const solid = grow ? g.body : g.body.slice(0, -1);
+      const wall = head.x < 0 || head.x >= cols || head.y < 0 || head.y >= rows;
+      const self = !wall && solid.some(p => p.x === head.x && p.y === head.y);
+      if (wall || self) {
+        g.prev = g.body.map(p => ({ ...p }));
+        g.cause = wall ? 'wall' : 'self';
+        g.hitAt = g.real;
+        setCause(g.cause);
+        setPhase('over');
+        return;
+      }
+
+      g.prev = g.body.map(p => ({ ...p }));
+      const next = [head, ...g.body];
+      if (grow) {
+        g.tones.push(g.digest[growAt].tone);
+        g.digest.splice(growAt, 1);
+      } else {
+        next.pop();
+      }
+      g.body = next;
+
+      const cell = cellSize();
+      const { w, h } = sizeRef.current;
+      const ox = (w - cell * cols) / 2;
+      const oy = (h - cell * rows) / 2;
+      const at = (p: Pt) => ({ x: ox + (p.x + 0.5) * cell, y: oy + (p.y + 0.5) * cell });
+
+      const eat = (f: Food, points: number) => {
+        g.score += points;
+        g.digest.push({ tone: f.bonus ? GOLD : f.tone, idx: 0 });
+        const c = at(f);
+        burst(g, c.x, c.y, f.tone, f.bonus ? 26 : 14, cell);
+        g.pops.push({ x: c.x, y: c.y, t0: g.real, text: `+${points}`, tone: f.bonus ? GOLD : CREAM });
+        setScore(g.score);
+        if (g.score > bestRef.current) {
+          bestRef.current = g.score;
+          setBest(g.score);
+          try { localStorage.setItem(BEST_KEY, String(g.score)); } catch { /* private mode */ }
+          if (bestAtStart.current > 0) setRecord(true);
+        }
+        g.stepMs = stepFor(g.score);
+      };
+
+      if (head.x === g.food.x && head.y === g.food.y) {
+        eat(g.food, 1);
+        g.eaten++;
+        g.food = makeFood(cols, rows, g, false, g.real, g.clock);
+        if (g.eaten % 5 === 0 && !g.bonus) g.bonus = makeFood(cols, rows, g, true, g.real, g.clock);
+      } else if (g.bonus && head.x === g.bonus.x && head.y === g.bonus.y) {
+        eat(g.bonus, 3);
+        g.bonus = null;
+      }
+    };
+
+    const draw = () => {
+      const canvas = canvasRef.current;
+      const ctx = canvas?.getContext('2d');
+      if (!canvas || !ctx) return;
+      const g = gameRef.current;
+      const { w, h, dpr } = sizeRef.current;
+      const cell = Math.min(w / cols, h / rows);
+      const bw = cell * cols;
+      const bh = cell * rows;
+      const ox = (w - bw) / 2;
+      const oy = (h - bh) / 2;
+      const t = g.real;
+      const running = g.phase === 'run';
+      const p = g.phase === 'run' || g.phase === 'paused' ? clamp01((g.clock - g.lastStep) / g.stepMs) : 1;
+      const smooth = p * p * (3 - 2 * p);
+
+      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      ctx.clearRect(0, 0, w, h);
+
+      // Hit: short shake.
+      const sinceHit = t - g.hitAt;
+      if (g.phase === 'over' && sinceHit < 380 && !reducedMotion.current) {
+        const k = 1 - sinceHit / 380;
+        ctx.translate((Math.random() - 0.5) * cell * 0.4 * k, (Math.random() - 0.5) * cell * 0.4 * k);
+      }
+
+      // Board: a clean wine sheet with a soft checker, filling the frame.
+      const r0 = Math.min(18, cell * 0.45);
+      ctx.save();
+      ctx.beginPath();
+      ctx.roundRect(ox, oy, bw, bh, r0);
+      ctx.clip();
+      ctx.fillStyle = 'rgba(34,13,20,0.94)';
+      ctx.fillRect(ox, oy, bw, bh);
+      ctx.fillStyle = 'rgba(255,236,228,0.035)';
+      for (let y = 0; y < rows; y++) {
+        for (let x = (y & 1); x < cols; x += 2) ctx.fillRect(ox + x * cell, oy + y * cell, cell, cell);
+      }
+      const vignette = ctx.createRadialGradient(ox + bw / 2, oy + bh * 0.42, Math.min(bw, bh) * 0.25, ox + bw / 2, oy + bh / 2, Math.max(bw, bh) * 0.78);
+      vignette.addColorStop(0, 'rgba(120,40,56,0.10)');
+      vignette.addColorStop(1, 'rgba(0,0,0,0.30)');
+      ctx.fillStyle = vignette;
+      ctx.fillRect(ox, oy, bw, bh);
+
+      // Petal
+      const f = g.food;
+      {
+        const fx = ox + (f.x + 0.5) * cell;
+        const fy = oy + (f.y + 0.5) * cell;
+        const appear = clamp01((t - f.bornReal) / 260);
+        const pop = appear < 1 ? 1 - Math.pow(1 - appear, 3) + Math.sin(appear * Math.PI) * 0.25 : 1;
+        const s = cell * 0.44 * pop * (1 + 0.035 * Math.sin(t / 320));
+        const bob = reducedMotion.current ? 0 : Math.sin(t / 520 + f.x) * cell * 0.035;
+        const glow = ctx.createRadialGradient(fx, fy, 0, fx, fy, cell * 0.9);
+        glow.addColorStop(0, rgba(f.tone, 0.30 * appear));
+        glow.addColorStop(1, rgba(f.tone, 0));
+        ctx.fillStyle = glow;
+        ctx.fillRect(fx - cell, fy - cell, cell * 2, cell * 2);
+        ctx.save();
+        ctx.translate(fx, fy + bob);
+        ctx.rotate(f.rot + Math.sin(t / 900 + f.x) * 0.16);
+        // contact shadow
+        ctx.save();
+        ctx.translate(s * 0.08, s * 0.22);
+        petalPath(ctx, s);
+        ctx.fillStyle = 'rgba(0,0,0,0.28)';
+        ctx.fill();
+        ctx.restore();
+        petalPath(ctx, s);
+        const pg = ctx.createLinearGradient(-s * 0.4, -s, s * 0.4, s);
+        pg.addColorStop(0, rgba(shade(f.tone, 0.45)));
+        pg.addColorStop(0.55, rgba(f.tone));
+        pg.addColorStop(1, rgba(shade(f.tone, -0.18)));
+        ctx.fillStyle = pg;
+        ctx.fill();
+        ctx.strokeStyle = rgba(shade(f.tone, -0.55), 0.7);
+        ctx.lineWidth = Math.max(1, s * 0.07);
+        ctx.lineJoin = 'round';
+        ctx.stroke();
+        // vein + sheen
+        ctx.lineCap = 'round';
+        ctx.strokeStyle = rgba(shade(f.tone, -0.4), 0.4);
+        ctx.lineWidth = Math.max(0.8, s * 0.05);
+        ctx.beginPath();
+        ctx.moveTo(0, s * 0.8);
+        ctx.quadraticCurveTo(s * 0.06, 0, 0, -s * 0.55);
+        ctx.stroke();
+        ctx.strokeStyle = 'rgba(255,250,244,0.6)';
+        ctx.lineWidth = Math.max(1, s * 0.09);
+        ctx.beginPath();
+        ctx.moveTo(-s * 0.62, -s * 0.2);
+        ctx.quadraticCurveTo(-s * 0.6, -s * 0.72, -s * 0.3, -s * 0.8);
+        ctx.stroke();
+        ctx.restore();
+      }
+
+      // Golden blossom (worth 3, fades away)
+      if (g.bonus) {
+        const b = g.bonus;
+        const left = 1 - (g.clock - b.bornClock) / BONUS_MS;
+        if (left <= 0) {
+          g.bonus = null;
+        } else {
+          const bx = ox + (b.x + 0.5) * cell;
+          const by = oy + (b.y + 0.5) * cell;
+          const appear = clamp01((t - b.bornReal) / 300);
+          const flicker = left < 0.25 ? 0.55 + 0.45 * Math.abs(Math.sin(t / 90)) : 1;
+          const a = appear * flicker;
+          const glow = ctx.createRadialGradient(bx, by, 0, bx, by, cell * 1.15);
+          glow.addColorStop(0, rgba(GOLD, 0.45 * a));
+          glow.addColorStop(1, rgba(GOLD, 0));
+          ctx.fillStyle = glow;
+          ctx.fillRect(bx - cell * 1.2, by - cell * 1.2, cell * 2.4, cell * 2.4);
+          ctx.save();
+          ctx.translate(bx, by);
+          ctx.globalAlpha = a;
+          ctx.rotate(reducedMotion.current ? 0 : t / 2400);
+          const pr = cell * 0.2 * (0.6 + 0.4 * appear);
+          for (let i = 0; i < 5; i++) {
+            const ang = (i / 5) * Math.PI * 2;
+            ctx.save();
+            ctx.rotate(ang);
+            ctx.beginPath();
+            ctx.ellipse(0, -pr * 1.05, pr * 0.62, pr * 0.95, 0, 0, Math.PI * 2);
+            const lg = ctx.createLinearGradient(0, -pr * 2, 0, 0);
+            lg.addColorStop(0, rgba(shade(GOLD, 0.5)));
+            lg.addColorStop(1, rgba(GOLD));
+            ctx.fillStyle = lg;
+            ctx.fill();
+            ctx.strokeStyle = rgba(shade(GOLD, -0.5), 0.75);
+            ctx.lineWidth = Math.max(1, cell * 0.03);
+            ctx.stroke();
+            ctx.restore();
+          }
+          ctx.beginPath();
+          ctx.arc(0, 0, pr * 0.55, 0, Math.PI * 2);
+          ctx.fillStyle = rgba(shade(CORAL, -0.1));
+          ctx.fill();
+          ctx.strokeStyle = rgba(shade(GOLD, -0.55), 0.8);
+          ctx.stroke();
+          ctx.restore();
+          // timer
+          ctx.strokeStyle = rgba(shade(GOLD, 0.2), 0.75 * a);
+          ctx.lineWidth = Math.max(1.5, cell * 0.055);
+          ctx.lineCap = 'round';
+          ctx.beginPath();
+          ctx.arc(bx, by, cell * 0.5, -Math.PI / 2, -Math.PI / 2 + left * Math.PI * 2);
+          ctx.stroke();
+        }
+      }
+
+      // Body positions, interpolated between steps.
+      const n = g.body.length;
+      const pos = g.body.map((cur, i) => {
+        const from = g.prev[i] ?? g.prev[g.prev.length - 1];
+        const k = g.phase === 'over' ? 1 : smooth;
+        return { x: ox + (from.x + (cur.x - from.x) * k + 0.5) * cell, y: oy + (from.y + (cur.y - from.y) * k + 0.5) * cell };
+      });
+      const crawl = running ? t : g.clock; // legs and waves move only while it walks
+      const radius = (i: number) => {
+        if (i === 0) return cell * 0.6;
+        const fromTail = n - 1 - i;
+        const taper = fromTail === 0 ? 0.68 : fromTail === 1 ? 0.82 : fromTail === 2 ? 0.93 : 1;
+        const wave = 1 + 0.045 * Math.sin(crawl / 130 - i * 0.9) + (running ? 0 : 0.02 * Math.sin(t / 600 - i * 0.5));
+        let bulge = 0;
+        for (const q of g.digest) {
+          const at = q.idx + (running ? smooth : 1);
+          bulge = Math.max(bulge, 1 - Math.abs(i - at));
+        }
+        return cell * 0.5 * taper * wave * (1 + 0.22 * Math.max(0, bulge));
+      };
+      const tangent = (i: number) => {
+        const a = pos[Math.max(0, i - 1)];
+        const b = pos[Math.min(n - 1, i + 1)];
+        let dx = a.x - b.x;
+        let dy = a.y - b.y;
+        const len = Math.hypot(dx, dy);
+        if (len < 0.001) { dx = DELTA[g.dir].x; dy = DELTA[g.dir].y; return { x: dx, y: dy }; }
+        return { x: dx / len, y: dy / len };
+      };
+      const dead = g.phase === 'over';
+      const DEAD: RGB = [104, 84, 90];
+      const toneOf = (i: number): RGB => {
+        let c = g.tones[i] ?? ROSE;
+        for (const q of g.digest) {
+          const at = q.idx + (running ? smooth : 1);
+          const k = Math.max(0, 1 - Math.abs(i - at));
+          if (k > 0) c = mix(c, q.tone, k * 0.6);
+        }
+        return dead ? mix(c, DEAD, 0.5) : c;
+      };
+      const outline = rgba(dead ? shade(DEAD, -0.55) : shade(WINE, -0.55));
+      const lw = Math.max(1.25, cell * 0.05);
+
+      // Soft contact shadow (one union path so it does not stack up)
+      ctx.fillStyle = 'rgba(0,0,0,0.30)';
+      ctx.beginPath();
+      for (let i = n - 1; i >= 0; i--) {
+        const r = radius(i);
+        ctx.moveTo(pos[i].x + r * 0.06 + r, pos[i].y + r * 0.26);
+        ctx.arc(pos[i].x + r * 0.06, pos[i].y + r * 0.26, r, 0, Math.PI * 2);
+      }
+      ctx.fill();
+
+      // Little feet
+      ctx.fillStyle = outline;
+      for (let i = n - 1; i >= 1; i--) {
+        const r = radius(i);
+        const tg = tangent(i);
+        const nx = -tg.y;
+        const ny = tg.x;
+        for (const side of [1, -1]) {
+          const sw = Math.sin(crawl / 85 + i * 1.7 + (side > 0 ? 0 : Math.PI)) * r * 0.22;
+          ctx.beginPath();
+          ctx.ellipse(pos[i].x + nx * side * r * 0.92 + tg.x * sw, pos[i].y + ny * side * r * 0.92 + tg.y * sw, r * 0.2, r * 0.15, Math.atan2(ny, nx), 0, Math.PI * 2);
+          ctx.fill();
+        }
+      }
+
+      // Spine: a continuous outline-coloured body under the beads, so turns never show gaps.
+      ctx.strokeStyle = outline;
+      ctx.lineWidth = cell * 0.78 + lw * 2;
+      ctx.lineCap = 'round';
+      ctx.lineJoin = 'round';
+      ctx.beginPath();
+      ctx.moveTo(pos[n - 1].x, pos[n - 1].y);
+      for (let i = n - 2; i >= 0; i--) ctx.lineTo(pos[i].x, pos[i].y);
+      ctx.stroke();
+
+      // Segments, tail first: flat colour, crisp outline, one highlight and a cream spot.
+      for (let i = n - 1; i >= 1; i--) {
+        const r = radius(i);
+        const c = toneOf(i);
+        const { x, y } = pos[i];
+        const gr = ctx.createLinearGradient(x, y - r, x, y + r);
+        gr.addColorStop(0, rgba(shade(c, 0.22)));
+        gr.addColorStop(0.55, rgba(c));
+        gr.addColorStop(1, rgba(shade(c, -0.16)));
+        ctx.fillStyle = gr;
+        ctx.beginPath();
+        ctx.arc(x, y, r, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.strokeStyle = outline;
+        ctx.lineWidth = lw;
+        ctx.stroke();
+        // highlight
+        ctx.fillStyle = 'rgba(255,250,245,0.38)';
+        ctx.beginPath();
+        ctx.ellipse(x - r * 0.3, y - r * 0.42, r * 0.3, r * 0.17, -0.5, 0, Math.PI * 2);
+        ctx.fill();
+        // spot
+        ctx.fillStyle = rgba(dead ? shade(DEAD, 0.4) : CREAM, 0.55);
+        ctx.beginPath();
+        ctx.arc(x + r * 0.22, y + r * 0.2, r * 0.13, 0, Math.PI * 2);
+        ctx.fill();
+      }
+
+      // Head
+      {
+        const r = radius(0);
+        const { x, y } = pos[0];
+        const target = Math.atan2(DELTA[g.dir].y, DELTA[g.dir].x);
+        let diff = target - g.headAngle;
+        while (diff > Math.PI) diff -= Math.PI * 2;
+        while (diff < -Math.PI) diff += Math.PI * 2;
+        g.headAngle += diff * 0.28;
+
+        // Eyes look at the nearest thing to eat.
+        const goal = g.bonus ?? g.food;
+        const gx = ox + (goal.x + 0.5) * cell - x;
+        const gy = oy + (goal.y + 0.5) * cell - y;
+        const look = Math.atan2(gy, gx) - g.headAngle;
+
+        ctx.save();
+        ctx.translate(x, y);
+        ctx.rotate(g.headAngle);
+
+        // antennae
+        const wob = reducedMotion.current ? 0 : Math.sin(t / 210) * r * 0.1;
+        ctx.strokeStyle = outline;
+        ctx.lineWidth = Math.max(1.25, r * 0.1);
+        ctx.lineCap = 'round';
+        for (const s of [1, -1]) {
+          const tipX = r * 1.0 + wob * s * 0.5;
+          const tipY = s * (r * 1.18 + wob);
+          ctx.beginPath();
+          ctx.moveTo(r * 0.15, s * r * 0.5);
+          ctx.quadraticCurveTo(r * 0.5, s * r * 1.05, tipX, tipY);
+          ctx.stroke();
+          ctx.fillStyle = rgba(dead ? mix(ROSE, DEAD, 0.5) : ROSE);
+          ctx.beginPath();
+          ctx.arc(tipX, tipY, r * 0.2, 0, Math.PI * 2);
+          ctx.fill();
+          ctx.lineWidth = lw;
+          ctx.stroke();
+          ctx.lineWidth = Math.max(1.25, r * 0.1);
+        }
+
+        const headTone = dead ? mix(CREAM, [160, 140, 140], 0.4) : CREAM;
+        const hg = ctx.createRadialGradient(-r * 0.25, -r * 0.35, r * 0.1, 0, 0, r);
+        hg.addColorStop(0, rgba(shade(headTone, 0.6)));
+        hg.addColorStop(0.65, rgba(headTone));
+        hg.addColorStop(1, rgba(shade(headTone, -0.1)));
+        ctx.fillStyle = hg;
+        ctx.beginPath();
+        ctx.arc(0, 0, r, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.strokeStyle = outline;
+        ctx.lineWidth = lw;
+        ctx.stroke();
+
+        // blush
+        ctx.fillStyle = rgba(ROSE, dead ? 0.2 : 0.5);
+        for (const s of [1, -1]) {
+          ctx.beginPath();
+          ctx.ellipse(r * 0.2, s * r * 0.64, r * 0.18, r * 0.12, 0, 0, Math.PI * 2);
+          ctx.fill();
+        }
+
+        // eyes
+        const blink = !dead && (t % 3900) < 130 ? 0.12 : 1;
+        for (const s of [1, -1]) {
+          const ex = r * 0.34;
+          const ey = s * r * 0.3;
+          if (dead) {
+            ctx.strokeStyle = rgba(INK);
+            ctx.lineWidth = Math.max(1.25, r * 0.1);
+            const k = r * 0.13;
+            ctx.beginPath();
+            ctx.moveTo(ex - k, ey - k); ctx.lineTo(ex + k, ey + k);
+            ctx.moveTo(ex + k, ey - k); ctx.lineTo(ex - k, ey + k);
+            ctx.stroke();
+            continue;
+          }
+          ctx.fillStyle = 'rgb(255,253,250)';
+          ctx.beginPath();
+          ctx.ellipse(ex, ey, r * 0.24, r * 0.24 * blink, 0, 0, Math.PI * 2);
+          ctx.fill();
+          ctx.strokeStyle = rgba(INK, 0.55);
+          ctx.lineWidth = Math.max(1, r * 0.05);
+          ctx.stroke();
+          if (blink === 1) {
+            const px = ex + Math.cos(look) * r * 0.08;
+            const py = ey + Math.sin(look) * r * 0.08;
+            ctx.fillStyle = rgba(INK);
+            ctx.beginPath();
+            ctx.arc(px, py, r * 0.14, 0, Math.PI * 2);
+            ctx.fill();
+            ctx.fillStyle = 'rgba(255,255,255,0.95)';
+            ctx.beginPath();
+            ctx.arc(px + r * 0.045, py - r * 0.05, r * 0.05, 0, Math.PI * 2);
+            ctx.fill();
+          }
+        }
+
+        // mouth opens when a petal is close
+        const hc = g.body[0];
+        const near = [g.food, g.bonus].some(fd => fd && Math.abs(fd.x - hc.x) + Math.abs(fd.y - hc.y) <= 2);
+        if (!dead && near && running) {
+          ctx.fillStyle = rgba(shade(WINE, -0.35));
+          ctx.beginPath();
+          ctx.ellipse(r * 0.72, 0, r * 0.12, r * 0.18, 0, 0, Math.PI * 2);
+          ctx.fill();
+        } else {
+          ctx.strokeStyle = rgba(shade(WINE, -0.25), 0.9);
+          ctx.lineWidth = Math.max(1, r * 0.08);
+          ctx.beginPath();
+          ctx.arc(r * 0.58, 0, r * 0.17, dead ? Math.PI * 0.65 : -Math.PI * 0.35, dead ? Math.PI * 1.35 : Math.PI * 0.35);
+          ctx.stroke();
+        }
+        ctx.restore();
+      }
+
+      // Sparks
+      ctx.globalCompositeOperation = 'lighter';
+      for (const s of g.sparks) {
+        const k = s.life / s.max;
+        ctx.fillStyle = rgba(s.tone, 0.9 * k);
+        ctx.beginPath();
+        ctx.arc(s.x, s.y, s.r * (0.4 + 0.6 * k), 0, Math.PI * 2);
+        ctx.fill();
+      }
+      ctx.globalCompositeOperation = 'source-over';
+
+      // +1
+      for (const pp of g.pops) {
+        const k = clamp01((t - pp.t0) / 760);
+        ctx.font = `italic 600 ${Math.round(cell * 0.55)}px ${DISPLAY_FONT}`;
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'middle';
+        const py = pp.y - cell * 0.55 - k * cell * 0.8;
+        ctx.lineWidth = Math.max(2, cell * 0.08);
+        ctx.strokeStyle = `rgba(30,8,14,${0.7 * (1 - k * k)})`;
+        ctx.strokeText(pp.text, pp.x, py);
+        ctx.fillStyle = rgba(pp.tone, 1 - k * k);
+        ctx.fillText(pp.text, pp.x, py);
+      }
+
+      // Hit flash
+      if (dead && sinceHit < 420) {
+        ctx.fillStyle = rgba(ROSE, 0.22 * (1 - sinceHit / 420));
+        ctx.fillRect(ox, oy, bw, bh);
+      }
+      ctx.restore();
+      ctx.strokeStyle = 'rgba(255,228,218,0.12)';
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      ctx.roundRect(ox + 0.5, oy + 0.5, bw - 1, bh - 1, r0);
+      ctx.stroke();
+    };
+
+    const frame = (now: number) => {
+      const dt = Math.min(50, now - last);
+      last = now;
+      const g = gameRef.current;
+      g.real += dt;
+      if (g.phase === 'run') {
+        g.clock += dt;
+        let guard = 0;
+        while (g.phase === 'run' && g.clock - g.lastStep >= g.stepMs && guard++ < 3) {
+          g.lastStep += g.stepMs;
+          step();
+        }
+      }
+      for (const s of g.sparks) {
+        s.x += s.vx * dt;
+        s.y += s.vy * dt;
+        s.vy += 0.00012 * dt;
+        s.vx *= 0.985;
+        s.life -= dt;
+      }
+      g.sparks = g.sparks.filter(s => s.life > 0);
+      g.pops = g.pops.filter(pp => g.real - pp.t0 < 760);
+      if (sizeRef.current.w > 0) draw();
+      raf = requestAnimationFrame(frame);
+    };
+    raf = requestAnimationFrame(frame);
+    return () => cancelAnimationFrame(raf);
+  }, [cols, rows, setPhase]);
+
+  // Swipe (touch and mouse drag). Turns as soon as the finger has travelled, no need to lift it.
+  const onPointerDown = (e: ReactPointerEvent) => {
+    if ((e.target as HTMLElement).closest('button')) return;
+    swipeRef.current = { x: e.clientX, y: e.clientY, id: e.pointerId, moved: false };
+  };
+  const onPointerMove = (e: ReactPointerEvent) => {
+    const s = swipeRef.current;
+    if (!s || s.id !== e.pointerId) return;
+    const dx = e.clientX - s.x;
+    const dy = e.clientY - s.y;
+    if (Math.max(Math.abs(dx), Math.abs(dy)) < 22) return;
+    steer(Math.abs(dx) > Math.abs(dy) ? (dx > 0 ? 'R' : 'L') : (dy > 0 ? 'D' : 'U'));
+    swipeRef.current = { x: e.clientX, y: e.clientY, id: e.pointerId, moved: true };
+  };
+  const onPointerUp = (e: ReactPointerEvent) => {
+    const s = swipeRef.current;
+    swipeRef.current = null;
+    if (!s || s.id !== e.pointerId || s.moved) return;
+    const g = gameRef.current;
+    if (g.phase === 'ready' || g.phase === 'paused') togglePause();
+  };
+
+  const glass = 'bg-[rgba(18,7,11,0.62)] backdrop-blur-md border border-white/[0.08]';
+  const iconBtn = `w-8 h-8 grid place-items-center rounded-full ${glass} text-white/70 hover:text-white hover:bg-[rgba(18,7,11,0.82)] transition-colors`;
+  const causeText = cause === 'wall'
+    ? (es ? 'Contra la pared' : 'Hit the wall')
+    : (es ? 'Se ha enredado' : 'Tangled up');
+
+  return (
+    <div
+      className="absolute inset-0 z-10 flex flex-col p-2.5 bg-[rgba(14,5,8,0.45)] backdrop-blur-[3px] touch-none animate-in fade-in duration-300"
+      onPointerDown={onPointerDown}
+      onPointerMove={onPointerMove}
+      onPointerUp={onPointerUp}
+      onPointerCancel={() => { swipeRef.current = null; }}
+    >
+      {/* HUD */}
+      <div className="flex items-center justify-between gap-2">
+        <div className={`inline-flex items-baseline gap-2.5 h-8 px-3.5 rounded-full shrink-0 whitespace-nowrap ${glass}`}>
+          <span className="self-center font-display text-[20px] leading-none text-[hsl(30_45%_95%)] tabular-nums">{score}</span>
+          <span className="self-center font-body text-[9.5px] uppercase tracking-[0.18em] text-white/40">
+            {es ? 'récord' : 'best'} <span className="text-white/75 tabular-nums tracking-normal">{best}</span>
+          </span>
+        </div>
+        <div className="flex items-center gap-1.5 min-w-0">
+          <span className={`inline-flex items-center gap-1.5 min-w-0 h-8 px-3 rounded-full ${glass} text-white/70 font-body text-[10.5px]`} title={status} aria-live="polite">
+            <span className="w-1.5 h-1.5 rounded-full bg-[hsl(354_60%_66%)] animate-pulse shrink-0" />
+            {!narrow && <span className="truncate max-w-[9rem]">{status}</span>}
+            <span className="tabular-nums text-white/50">{elapsed}s</span>
+          </span>
+          {(phase === 'run' || phase === 'paused') && (
+            <button type="button" onClick={togglePause} className={iconBtn}
+              title={phase === 'paused' ? (es ? 'Seguir' : 'Resume') : (es ? 'Pausa' : 'Pause')}
+              aria-label={phase === 'paused' ? (es ? 'Seguir' : 'Resume') : (es ? 'Pausa' : 'Pause')}>
+              {phase === 'paused' ? <Play className="w-3.5 h-3.5 translate-x-[1px]" /> : <Pause className="w-3.5 h-3.5" />}
+            </button>
+          )}
+          <button type="button" onClick={onClose} className={iconBtn}
+            title={es ? 'Cerrar juego' : 'Close game'} aria-label={es ? 'Cerrar juego' : 'Close game'}>
+            <X className="w-3.5 h-3.5" />
+          </button>
+        </div>
+      </div>
+
+      {/* Board */}
+      <div className="relative flex-1 min-h-0 mt-1.5">
+        <canvas ref={canvasRef} className="absolute inset-0 w-full h-full block" aria-label={es ? 'Juego de la oruga' : 'Caterpillar game'} />
+
+        {phase === 'ready' && (
+          <div className="absolute inset-x-0 bottom-[9%] flex flex-col items-center text-center pointer-events-none animate-in fade-in slide-in-from-bottom-1 duration-500">
+            <p className="font-display italic text-[19px] text-[hsl(30_40%_94%)] drop-shadow-[0_1px_8px_rgba(0,0,0,0.6)]">
+              {es ? 'La oruga tiene hambre' : 'The caterpillar is hungry'}
+            </p>
+            <p className="mt-1 font-body text-[11.5px] tracking-wide text-white/55">
+              {touch ? (es ? 'Desliza para moverla' : 'Swipe to move it') : (es ? 'Flechas o WASD para moverla' : 'Arrows or WASD to move it')}
+            </p>
+          </div>
+        )}
+
+        {phase === 'paused' && (
+          <div className="absolute inset-0 flex flex-col items-center justify-center text-center rounded-[14px] bg-[rgba(14,5,8,0.5)] backdrop-blur-[2px] animate-in fade-in duration-200">
+            <p className="font-display italic text-[20px] text-[hsl(30_40%_95%)]">{es ? 'En pausa' : 'Paused'}</p>
+            <p className="mt-1 font-body text-[10.5px] tracking-wide text-white/50">
+              {touch ? (es ? 'Toca para seguir' : 'Tap to resume') : (es ? 'Espacio para seguir' : 'Space to resume')}
+            </p>
+          </div>
+        )}
+
+        {phase === 'over' && (
+          <div className="absolute inset-0 flex flex-col items-center justify-center text-center px-4 rounded-[14px] bg-[rgba(14,5,8,0.6)] backdrop-blur-[2px] animate-in fade-in zoom-in-95 duration-300 delay-200 fill-mode-both">
+            <p className="font-body text-[9.5px] uppercase tracking-[0.24em] text-white/45">{causeText}</p>
+            <p className="mt-2 font-display text-[48px] leading-none text-[hsl(30_45%_95%)] tabular-nums">{score}</p>
+            <p className="mt-2 font-body text-[11px] text-white/50">
+              {record
+                ? <span className="text-[hsl(32_75%_72%)]">{es ? 'Nuevo récord' : 'New best'}</span>
+                : <>{es ? 'Récord' : 'Best'} <span className="text-white/75 tabular-nums">{best}</span></>}
+            </p>
+            <button
+              type="button"
+              onClick={restart}
+              className="mt-4 inline-flex items-center gap-1.5 h-8 px-4 rounded-full bg-[hsl(354_55%_52%)] hover:bg-[hsl(354_55%_47%)] text-white font-body text-[12px] font-medium shadow-[0_8px_24px_-8px_hsl(354_60%_35%/0.9)] transition active:scale-[0.97]"
+            >
+              <RotateCcw className="w-3.5 h-3.5" />
+              {es ? 'Otra vez' : 'Play again'}
+            </button>
+            {!touch && <p className="mt-2 font-body text-[10px] text-white/35">{es ? 'o pulsa espacio' : 'or press space'}</p>}
+          </div>
+        )}
+      </div>
+    </div>
+  );
+};
+
+/** Small hand-drawn caterpillar for the button that opens the game. */
+const CaterpillarGlyph = ({ className = '' }: { className?: string }) => (
+  <svg viewBox="0 0 32 16" className={className} aria-hidden="true">
+    <circle cx="4.6" cy="10.6" r="2.9" fill="hsl(354 48% 46%)" />
+    <circle cx="9.8" cy="9.6" r="3.5" fill="hsl(354 58% 66%)" />
+    <circle cx="15.6" cy="10.2" r="3.6" fill="hsl(354 48% 50%)" />
+    <circle cx="22.4" cy="8.8" r="4.4" fill="hsl(28 60% 93%)" />
+    <circle cx="24.1" cy="8.1" r="0.95" fill="rgb(36 11 16)" />
+    <path d="M21.2 4.8 Q21.6 1.9 24.2 1.5 M23.6 5 Q25 2.6 27.6 3" stroke="hsl(28 25% 72%)" strokeWidth="0.9" fill="none" strokeLinecap="round" />
+    <circle cx="24.4" cy="1.5" r="1.05" fill="hsl(354 58% 66%)" />
+    <circle cx="27.8" cy="3" r="1.05" fill="hsl(354 58% 66%)" />
+  </svg>
+);
 
 interface ImageForgeProps {
   aspect?: string;
@@ -37,17 +966,17 @@ interface ImageForgeProps {
   /** Current step from the server ("Haciendo un boceto…", "Generando imagen…") */
   label?: string;
   language?: string;
+  kind?: 'image' | 'video';
   className?: string;
 }
 
-// Small deterministic random so a frame keeps its strokes across re-renders.
-const rng = (seed: number) => () => { seed = (seed * 16807) % 2147483647; return (seed - 1) / 2147483646; };
+const ARROW_DIR: Record<string, Dir> = { ArrowUp: 'U', ArrowDown: 'D', ArrowLeft: 'L', ArrowRight: 'R' };
 
-const ImageForge = ({ aspect = '1:1', started, label, language = 'es', className = '' }: ImageForgeProps) => {
-  const wrapRef = useRef<HTMLDivElement>(null);
-  const canvasRef = useRef<HTMLCanvasElement>(null);
+const ImageForge = ({ aspect = '1:1', started, label, language = 'es', kind = 'image', className = '' }: ImageForgeProps) => {
   const startRef = useRef<number>(started ? started * 1000 : Date.now());
   const [elapsed, setElapsed] = useState(0);
+  const [playing, setPlaying] = useState(false);
+  const firstDir = useRef<Dir | undefined>(undefined);
   const es = !language || language.startsWith('es');
 
   useEffect(() => { if (started) startRef.current = started * 1000; }, [started]);
@@ -58,171 +987,68 @@ const ImageForge = ({ aspect = '1:1', started, label, language = 'es', className
     return () => clearInterval(t);
   }, []);
 
+  // Pressing an arrow key while waiting opens the game and starts moving that way (unless typing).
   useEffect(() => {
-    const canvas = canvasRef.current;
-    const wrap = wrapRef.current;
-    if (!canvas || !wrap) return;
-    const ctx = canvas.getContext('2d');
-    if (!ctx) return;
-    const reduce = window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
-    const rand = rng(Math.floor(startRef.current / 1000) % 100000 + 7);
-    let W = 0, H = 0, dpr = 1;
-
-    // Film grain, made once and slid around every frame.
-    const grain = document.createElement('canvas');
-    grain.width = grain.height = 160;
-    const g = grain.getContext('2d')!;
-    const gd = g.createImageData(160, 160);
-    for (let i = 0; i < gd.data.length; i += 4) {
-      const v = Math.random() * 255;
-      gd.data[i] = gd.data[i + 1] = gd.data[i + 2] = v;
-      gd.data[i + 3] = 255;
-    }
-    g.putImageData(gd, 0, 0);
-
-    const dark = isDark();
-    const palette = dark
-      ? ['hsla(354,56%,46%,A)', 'hsla(354,48%,62%,A)', 'hsla(30,48%,58%,A)', 'hsla(30,32%,86%,A)', 'hsla(352,60%,30%,A)', 'hsla(18,40%,44%,A)', 'hsla(340,30%,52%,A)']
-      : ['hsla(354,52%,40%,A)', 'hsla(354,46%,58%,A)', 'hsla(30,52%,60%,A)', 'hsla(28,40%,74%,A)', 'hsla(352,58%,30%,A)', 'hsla(18,44%,48%,A)', 'hsla(340,30%,60%,A)'];
-    const blobs = palette.map((color, i) => ({
-      color, r: 0.32 + rand() * 0.32, fx: 0.05 + rand() * 0.09, fy: 0.04 + rand() * 0.08,
-      px: rand() * Math.PI * 2, py: rand() * Math.PI * 2, cx: 0.2 + rand() * 0.6, cy: 0.2 + rand() * 0.6, k: i,
-    }));
-    // A loose pencil sketch: a few long curves that draw themselves during the first seconds.
-    const strokes = Array.from({ length: 6 }, () => {
-      const p = [0, 1, 2, 3].map(() => [0.1 + rand() * 0.8, 0.1 + rand() * 0.8]);
-      return { p, delay: rand() * 3.5, dur: 2.2 + rand() * 2.5, w: 0.8 + rand() * 1.3 };
-    });
-    const bez = (p: number[][], t: number) => {
-      const u = 1 - t;
-      return [0, 1].map(k => u * u * u * p[0][k] + 3 * u * u * t * p[1][k] + 3 * u * t * t * p[2][k] + t * t * t * p[3][k]);
+    if (playing) return;
+    const onArrow = (e: KeyboardEvent) => {
+      if (isTyping(e.target)) return;
+      const d = ARROW_DIR[e.key];
+      if (!d) return;
+      e.preventDefault();
+      firstDir.current = d;
+      setPlaying(true);
     };
+    window.addEventListener('keydown', onArrow, { passive: false });
+    return () => window.removeEventListener('keydown', onArrow);
+  }, [playing]);
 
-    const resize = () => {
-      const r = wrap.getBoundingClientRect();
-      dpr = Math.min(window.devicePixelRatio || 1, 2);
-      W = Math.max(1, Math.round(r.width * dpr));
-      H = Math.max(1, Math.round(r.height * dpr));
-      canvas.width = W; canvas.height = H;
-    };
-    resize();
-    const ro = new ResizeObserver(resize);
-    ro.observe(wrap);
+  const step = label || (
+    kind === 'video'
+      ? (es ? 'Creando tu vídeo…' : 'Creating your video…')
+      : (es ? 'Creando tu imagen…' : 'Creating your image…')
+  );
 
-    let visible = true;
-    const io = new IntersectionObserver(([e]) => { visible = e.isIntersecting; });
-    io.observe(wrap);
+  const close = useCallback(() => { firstDir.current = undefined; setPlaying(false); }, []);
 
-    let raf = 0, last = 0;
-    const draw = (now: number) => {
-      const t = (Date.now() - startRef.current) / 1000;
-      // Typical generation takes 15-30 s: the picture "develops" quickly at first, then slowly.
-      const p = 1 - Math.exp(-Math.max(0, t) / 13);
-      const m = Math.min(W, H);
-      ctx.globalCompositeOperation = 'source-over';
-      ctx.globalAlpha = 1;
-      ctx.fillStyle = dark ? 'hsl(20,12%,8%)' : 'hsl(35,28%,92%)';
-      ctx.fillRect(0, 0, W, H);
-
-      // Pigments: soft fields that drift on slow, never-repeating paths and grow denser.
-      ctx.globalCompositeOperation = dark ? 'screen' : 'multiply';
-      for (const b of blobs) {
-        const x = (b.cx + 0.28 * Math.sin(t * b.fx * 2 + b.px) + 0.12 * Math.sin(t * b.fy * 3.1 + b.k)) * W;
-        const y = (b.cy + 0.26 * Math.cos(t * b.fy * 2 + b.py) + 0.1 * Math.sin(t * b.fx * 2.7 + b.k * 1.7)) * H;
-        const r = (b.r * (0.75 + 0.35 * p) + 0.05 * Math.sin(t * 0.6 + b.k)) * Math.max(W, H);
-        const a = (dark ? 0.26 : 0.22) + 0.42 * p;
-        const grad = ctx.createRadialGradient(x, y, 0, x, y, r);
-        grad.addColorStop(0, b.color.replace('A', a.toFixed(3)));
-        grad.addColorStop(0.55, b.color.replace('A', (a * 0.45).toFixed(3)));
-        grad.addColorStop(1, b.color.replace('A', '0'));
-        ctx.fillStyle = grad;
-        ctx.fillRect(0, 0, W, H);
-      }
-
-      // The sketch: cream (or ink, on paper) lines drawn along their curve, fading as colour takes over.
-      ctx.globalCompositeOperation = 'source-over';
-      ctx.lineCap = 'round';
-      for (const s of strokes) {
-        const k = Math.min(1, Math.max(0, (t - s.delay) / s.dur));
-        if (k <= 0) continue;
-        const fade = 0.55 * (1 - 0.7 * p);
-        ctx.strokeStyle = dark ? `rgba(251,243,234,${fade.toFixed(3)})` : `rgba(80,30,36,${(fade * 0.8).toFixed(3)})`;
-        ctx.lineWidth = s.w * dpr;
-        ctx.beginPath();
-        const steps = 48;
-        for (let i = 0; i <= steps * k; i++) {
-          const [px, py] = bez(s.p, i / steps);
-          if (i === 0) ctx.moveTo(px * W, py * H); else ctx.lineTo(px * W, py * H);
-        }
-        ctx.stroke();
-      }
-
-      // A band of light sweeping down, like a denoising pass over the canvas.
-      const sweep = ((t * 0.18) % 1.4) - 0.2;
-      const band = ctx.createLinearGradient(0, (sweep - 0.18) * H, 0, (sweep + 0.18) * H);
-      band.addColorStop(0, 'rgba(255,240,228,0)');
-      band.addColorStop(0.5, `rgba(255,240,228,${(dark ? 0.1 : 0.16).toFixed(3)})`);
-      band.addColorStop(1, 'rgba(255,240,228,0)');
-      ctx.fillStyle = band;
-      ctx.fillRect(0, 0, W, H);
-
-      // Grain that clears as the image develops.
-      ctx.globalCompositeOperation = dark ? 'overlay' : 'soft-light';
-      ctx.globalAlpha = 0.55 * (1 - 0.65 * p);
-      const pat = ctx.createPattern(grain, 'repeat');
-      if (pat) {
-        const ox = Math.floor(Math.random() * 160), oy = Math.floor(Math.random() * 160);
-        ctx.translate(-ox, -oy);
-        ctx.fillStyle = pat;
-        ctx.fillRect(ox, oy, W, H);
-        ctx.setTransform(1, 0, 0, 1, 0, 0);
-      }
-
-      // Vignette.
-      ctx.globalCompositeOperation = 'source-over';
-      ctx.globalAlpha = 1;
-      const v = ctx.createRadialGradient(W / 2, H / 2, m * 0.25, W / 2, H / 2, Math.hypot(W, H) * 0.6);
-      v.addColorStop(0, 'rgba(0,0,0,0)');
-      v.addColorStop(1, dark ? 'rgba(0,0,0,0.42)' : 'rgba(60,30,30,0.16)');
-      ctx.fillStyle = v;
-      ctx.fillRect(0, 0, W, H);
-      last = now;
-    };
-    const loop = (now: number) => {
-      raf = requestAnimationFrame(loop);
-      if (!visible || document.hidden || now - last < 33) return;   // ~30 fps is plenty for pigment
-      draw(now);
-    };
-    draw(performance.now());
-    if (!reduce) raf = requestAnimationFrame(loop);
-    return () => { cancelAnimationFrame(raf); ro.disconnect(); io.disconnect(); };
-  }, []);
-
-  const step = label || (es ? 'Creando tu imagen…' : 'Creating your image…');
   return (
     <div
-      ref={wrapRef}
-      className={`relative overflow-hidden rounded-2xl deiza-border deiza-shadow-lg select-none ${className}`}
-      style={imageBoxStyle(aspect)}
-      role="img"
-      aria-label={es ? `Generando una imagen ${aspect}` : `Generating a ${aspect} image`}
+      className={`relative overflow-hidden rounded-2xl deiza-border deiza-shadow-lg select-none transition-[width] duration-500 ease-[cubic-bezier(.2,.8,.2,1)] motion-reduce:transition-none ${className}`}
+      style={{ ...(playing ? playBoxStyle(aspect) : imageBoxStyle(aspect)), background: PARTICLE_GROUND }}
+      role="region"
+      aria-label={es ? `Generando ${kind === 'video' ? 'un vídeo' : 'una imagen'} ${aspect}` : `Generating a ${aspect} ${kind}`}
     >
-      <canvas ref={canvasRef} className="absolute inset-0 w-full h-full" aria-hidden="true" />
-      <div className="absolute inset-0 grid place-items-center pointer-events-none" aria-hidden="true">
-        <RoseMark size={56} mode="bloom" className="opacity-40 mix-blend-soft-light text-[hsl(30_30%_96%)]" />
-      </div>
-      <span className="absolute top-3 right-3 font-body text-[10px] tracking-[0.18em] tabular-nums text-[hsl(30_30%_96%/.72)] mix-blend-difference" aria-hidden="true">
-        {aspect}
-      </span>
-      <div className="absolute left-3 right-3 bottom-3 flex items-center gap-2" aria-live="polite">
-        <span className="inline-flex items-center gap-2 max-w-full min-w-0 pl-2.5 pr-3 py-1.5 rounded-full bg-black/45 backdrop-blur-md text-white/90 font-body text-[11.5px]">
+      <RoseParticles started={started ?? Math.floor(startRef.current / 1000)} />
+      {!playing && (
+        <>
+          <span className="absolute top-3 right-3 font-body text-[10px] tracking-[0.18em] tabular-nums text-[hsl(30_30%_96%/.72)] mix-blend-difference" aria-hidden="true">
+            {aspect}
+          </span>
+          <div className="absolute top-3 left-3 z-10">
+            <button
+              type="button"
+              onClick={() => { firstDir.current = undefined; setPlaying(true); }}
+              className="group inline-flex items-center gap-2 h-8 pl-2.5 pr-3.5 rounded-full bg-[rgba(18,7,11,0.55)] hover:bg-[rgba(18,7,11,0.78)] backdrop-blur-md border border-white/[0.1] hover:border-white/[0.18] text-[hsl(30_40%_94%)] font-body text-[11.5px] font-medium shadow-[0_4px_16px_-6px_rgba(0,0,0,0.6)] transition active:scale-[0.97]"
+            >
+              <CaterpillarGlyph className="w-[26px] h-[13px] transition-transform duration-300 group-hover:translate-x-[2px]" />
+              <span>{es ? 'Jugar a la oruga' : 'Play caterpillar'}</span>
+            </button>
+          </div>
+        </>
+      )}
+
+      {playing && (
+        <OrugaGame aspect={aspect} es={es} status={step} elapsed={elapsed} initialDir={firstDir.current} onClose={close} />
+      )}
+
+      {!playing && <div className="absolute left-3 right-3 bottom-3 z-20 flex items-center gap-2 pointer-events-none" aria-live="polite">
+        <span className="inline-flex items-center gap-2 max-w-full min-w-0 pl-2.5 pr-3 py-1.5 rounded-full bg-black/55 backdrop-blur-md text-white/90 font-body text-[11.5px]">
           <span className="w-1.5 h-1.5 rounded-full bg-[hsl(354_60%_66%)] animate-pulse shrink-0" />
           <span className="truncate">{step}</span>
         </span>
-        <span className="ml-auto shrink-0 px-2 py-1 rounded-full bg-black/35 backdrop-blur-md text-white/75 font-body text-[10.5px] tabular-nums">
+        <span className="ml-auto shrink-0 px-2 py-1 rounded-full bg-black/45 backdrop-blur-md text-white/75 font-body text-[10.5px] tabular-nums">
           {elapsed}s
         </span>
-      </div>
+      </div>}
     </div>
   );
 };

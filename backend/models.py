@@ -43,6 +43,21 @@ def usage_units(prompt=0, completion=0, cached=0, reread=0, reasoning=0) -> int:
 # Calibration (medido en producción, sep-2026): a Liquid chat turn with history ~15-25k UU; a
 # medium Code task (30 agent rounds) ~0.4M UU with Liquid and ~0.6M with Solid (it caches).
 # Friend covers a long afternoon of coding (or ~150 chat turns) per window; Signet 2x that.
+# plans v4 (20-nov-2026): Free (two modes), Friend, Signet, Ultra and the team plans Team and Company
+# (limits per person). Free has two buckets: 'gratis' (Liquid 5.1 only, much more usage) and the
+# trial of the full models (the old free limits). Paid limits only grow from plans v3.
+def _paid(name, price, window, week, design, projects, files, extra=None):
+    d = {
+        'name': name, 'price_eur': price,
+        'token_limit': window, 'weekly_limit': week, 'weekly_windows': max(1, round(week / window)),
+        'models': ['fast', 'pro', 'ultra', 'design', 'code'], 'reset_hours': 5,
+        'projects': projects, 'project_files': files,
+        'model_token_limits': {'design': design},
+    }
+    d.update(extra or {})
+    return d
+
+
 PLANS = {
     'free': {
         'name': 'Free',
@@ -54,36 +69,24 @@ PLANS = {
         'reset_hours': 5,
         'projects': 1,
         'project_files': 5,
-        'model_token_limits': {},   # plans v3: Liquid uses the whole window (the 150k cap felt like a wall)
+        'model_token_limits': {},
+        # Free mode: one model (Liquid 5.1), no selector, five times the window of the trial
+        'gratis': {'token_limit': 1500000, 'weekly_limit': 12000000, 'model': 'Liquid 5.1'},
     },
-    'friend': {
-        'name': 'Friend',
-        'price_eur': 4.45,
-        'token_limit': 4000000,
-        'weekly_windows': 8,
-        'weekly_limit': 35000000,
-        'models': ['fast', 'pro', 'ultra', 'design', 'code'],
-        'reset_hours': 5,
-        'projects': 10,
-        'project_files': 30,
-        'model_token_limits': {
-            'design': 800000,       # ~20 images or 2-3 video clips per window
-        },
+    # Free trial (plans v4.1): one week per account, no card. What Free used to be: Gas 5.5, Liquid 6,
+    # a few images and Deiza Code, with the old Free limits. When it ends the account goes back to Free.
+    'prueba': {
+        'name': 'Prueba', 'price_eur': 0, 'trial_days': 7,
+        'token_limit': 300000, 'weekly_windows': 5, 'weekly_limit': 2500000,
+        'models': ['fast', 'pro', 'ultra', 'code'], 'reset_hours': 5,
+        'projects': 3, 'project_files': 10, 'model_token_limits': {},
     },
-    'signet': {
-        'name': 'Signet',
-        'price_eur': 7.75,
-        'token_limit': 8000000,
-        'weekly_windows': 10,
-        'weekly_limit': 85000000,
-        'models': ['fast', 'pro', 'ultra', 'design', 'code'],
-        'reset_hours': 5,
-        'projects': 50,
-        'project_files': 100,
-        'model_token_limits': {
-            'design': 2400000,
-        },
-    },
+    'friend':  _paid('Friend', 4.95, 4000000, 35000000, 800000, 10, 30),
+    'signet':  _paid('Signet', 15, 12000000, 140000000, 2400000, 50, 100),
+    'ultra':   _paid('Ultra', 60, 60000000, 700000000, 12000000, 200, 300, {'priority': True}),
+    'team':    _paid('Team', 20, 12000000, 140000000, 2400000, 50, 100, {'per_seat': True, 'seats': [2, 50]}),
+    'company': _paid('Company', 40, 30000000, 350000000, 6000000, 200, 300,
+                     {'per_seat': True, 'seats': [3, 200], 'priority': True}),
 }
 
 # Per-model multiplier on top of the UU (relative cost of each engine). Free pays more for the
@@ -92,11 +95,24 @@ MODEL_TOKEN_MULTIPLIER = {
     'fast':   {'free': 0.5, 'friend': 0.35, 'signet': 0.35},
     'pro':    {'free': 2,   'friend': 1,    'signet': 1},
     'ultra':  {'free': 4,   'friend': 2,    'signet': 1.8},
+    # Solid 5.5 (7-nov-2026): costs more than Liquid 5.5 ('pro', 1) and less than Solid 5 ('ultra', 2 / 1.8),
+    # so the same quota lasts about a third longer than on Solid 5. Free has no access to Solid anyway.
+    'ultra55': {'free': 3,  'friend': 1.5,  'signet': 1.35},
+    # Liquid 6 (13-nov-2026): a quarter cheaper per unit than Liquid 5.5 ('pro', 1). Its engine spends ~1.2x the
+    # units of Liquid 5.5 per message (it reasons before writing), so a message ends up ~8 % cheaper in quota.
+    'pro6':    {'free': 1.5, 'friend': 0.75, 'signet': 0.75},
     'design': {'free': 1,   'friend': 1,    'signet': 1},
     'image':  {'free': 1,   'friend': 1,    'signet': 1},
     'code':   {'free': 2,   'friend': 1,    'signet': 1},
     'vainilla': {'free': 0, 'friend': 0,    'signet': 0},
+    'gratis':  {'free': 1},
 }
+for _m in MODEL_TOKEN_MULTIPLIER.values():
+    if 'free' in _m:
+        _m.setdefault('prueba', _m['free'])
+    if 'signet' in _m:
+        for _p in ('ultra', 'team', 'company'):
+            _m.setdefault(_p, _m['signet'])
 
 IMAGE_RAW_COST = 40000     # UU per generated/edited image
 VIDEO_CLIP_COST = 300000   # UU per generated video clip
@@ -117,6 +133,30 @@ WEEK_EPOCH = datetime(2026, 1, 5)
 GRACE_FRACTION = 0.12
 GRACE_ACTIVE_MINUTES = 15   # "working" = something was charged in the last N minutes
 WARNING_PCT = 85
+
+
+def billing_model(model, variant=None, upstream=None):
+    """Usage key for a model call. Solid 5.5 is billed under its own multiplier ('ultra55'); Solid 5
+    (variant 'solid5') and every other tier keep theirs. `upstream` is the engine for Code/API calls."""
+    if variant == 'free51':
+        return 'gratis'   # plans v4: Free mode has its own bucket
+    if model in ('ultra', 'solid') and variant != 'solid5':
+        import os
+        from solid55_launch import solid55_enabled
+        # solid 5.5 k3.1 v1: Solid 5.5 runs on K3.1 since 9-nov-2026
+        solid55_upstream = os.getenv('SOLID55_MODEL', '').strip() or ''
+        if solid55_enabled() and (upstream is None or upstream == solid55_upstream):
+            return 'ultra55'
+    if model in ('pro', 'liquid') and upstream is None:
+        from liquid6_launch import liquid_generation
+        if liquid_generation(model, variant) == '6':
+            return 'pro6'
+    if upstream is not None:
+        # liquid 6 code v1: Code and the API on the Liquid 6 engine
+        from liquid6_launch import liquid6_enabled, liquid6_model
+        if upstream == liquid6_model() and liquid6_enabled() and model not in ('ultra', 'solid'):
+            return 'pro6'
+    return model
 
 
 def get_multiplier(model: str, plan: str) -> float:
@@ -219,6 +259,7 @@ class User(db.Model):
             UsageWindow.user_id == self.id,
             UsageWindow.created_at >= cutoff
         ).order_by(UsageWindow.created_at.asc()).all()
+        records = [r for r in records if self._in_bucket(r)]
 
         if not records:
             return None, [], None
@@ -243,6 +284,21 @@ class User(db.Model):
         # All previous windows have expired
         return None, [], None
 
+    # plans v4: Free users have two usage buckets. Set `user.usage_bucket = 'gratis'` before asking for
+    # usage to read Free mode's; everything else (the trial of the full models, paid plans) excludes it.
+    def _in_bucket(self, r) -> bool:
+        if getattr(self, 'usage_bucket', None) == 'gratis':
+            return r.model == 'gratis'
+        return r.model != 'gratis'
+
+    def _limits(self) -> dict:
+        plan_key = self.get_plan()
+        if plan_key == 'free' and getattr(self, 'usage_bucket', None) == 'gratis':
+            g = PLANS['free']['gratis']
+            return {'token_limit': g['token_limit'], 'weekly_limit': g['weekly_limit']}
+        info = PLANS.get(plan_key, PLANS['free'])
+        return {'token_limit': info['token_limit'], 'weekly_limit': weekly_limit_for(plan_key)}
+
     def get_weekly_period(self, now=None) -> tuple:
         """(start, end) of the current weekly period. Fixed 7-day periods anchored on the hour the
         account was created (weekly reset v1), so the reset moment is known in advance."""
@@ -256,12 +312,13 @@ class User(db.Model):
     def get_weekly_usage(self) -> dict:
         """Weighted tokens in the current weekly period against the weekly cap, and when it resets."""
         now = datetime.utcnow()
-        limit = weekly_limit_for(self.get_plan())
+        limit = self._limits()['weekly_limit']
         start, end = self.get_weekly_period(now)
         records = UsageWindow.query.filter(
             UsageWindow.user_id == self.id,
             UsageWindow.created_at >= start,
         ).all()
+        records = [r for r in records if self._in_bucket(r)]
         used = sum(r.weighted_tokens for r in records)
         remaining = max(0, limit - used)
         pct = min(100.0, round((used / limit) * 100, 1)) if limit > 0 else 0
@@ -310,9 +367,7 @@ class User(db.Model):
         """Returns the current usage stats for the user (starts only when user talks)."""
         self._window_used_raw = 0
         now = datetime.utcnow()
-        plan_key = self.get_plan()
-        plan_info = PLANS.get(plan_key, PLANS['free'])
-        token_limit = plan_info['token_limit']
+        token_limit = self._limits()['token_limit']
 
         window_start, windows, next_reset = self.get_active_usage_window()
         weekly = self.get_weekly_usage()
@@ -421,9 +476,45 @@ class UserPlan(db.Model):
     stripe_subscription_id = db.Column(db.String(255), nullable=True)
     activated_at = db.Column(db.DateTime, default=datetime.utcnow)
     expires_at = db.Column(db.DateTime, nullable=True)  # None = lifetime/manual
+    team_id = db.Column(db.Integer, nullable=True)       # plans v4: seat in a Team/Company plan
+    trial_used_at = db.Column(db.DateTime, nullable=True)  # plans v4.1: the free week was already used
 
     def __repr__(self):
         return f'<UserPlan user={self.user_id} plan={self.plan_key}>'
+
+
+class Team(db.Model):
+    """plans v4: a Team or Company plan. The owner pays for `seats`; members join with the invite link
+    and get the team's plan on their own account until the team's paid period ends."""
+    __tablename__ = 'teams'
+
+    id = db.Column(db.Integer, primary_key=True)
+    name = db.Column(db.String(80), nullable=False, default='Mi equipo')
+    owner_id = db.Column(db.Integer, db.ForeignKey('users.id'), nullable=False, index=True)
+    plan_key = db.Column(db.String(20), nullable=False, default='team')
+    seats = db.Column(db.Integer, nullable=False, default=2)
+    invite_code = db.Column(db.String(32), unique=True, nullable=False)
+    stripe_customer_id = db.Column(db.String(255), nullable=True)
+    stripe_subscription_id = db.Column(db.String(255), nullable=True, index=True)
+    created_at = db.Column(db.DateTime, default=datetime.utcnow)
+    expires_at = db.Column(db.DateTime, nullable=True)
+
+    def members(self):
+        return UserPlan.query.filter_by(team_id=self.id).all()
+
+    def to_dict(self, with_members=False):
+        d = {'id': self.id, 'name': self.name, 'plan': self.plan_key, 'seats': self.seats,
+             'owner_id': self.owner_id, 'invite_code': self.invite_code,
+             'expires_at': self.expires_at.isoformat() + 'Z' if self.expires_at else None}
+        if with_members:
+            rows = []
+            for up in self.members():
+                u = User.query.get(up.user_id)
+                if u:
+                    rows.append({'id': u.id, 'name': u.name, 'email': u.email, 'owner': u.id == self.owner_id})
+            d['members'] = rows
+            d['used'] = len(rows)
+        return d
 
 
 class UsageWindow(db.Model):

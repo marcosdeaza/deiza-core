@@ -1,0 +1,111 @@
+/* The rose loader: ghost + blooming fill + contour + sparks running along the petals. */
+.root {
+  --rl-tempo: 1;
+  --rl-unit: 2.7; /* viewBox units per CSS pixel, set from the size */
+  display: inline-block;
+  flex: none;
+  line-height: 0;
+  color: hsl(var(--primary));
+}
+
+:global(.dark) .root {
+  color: hsl(354 48% 60%);
+}
+
+.root svg {
+  display: block;
+  overflow: visible;
+}
+
+.body {
+  transform-box: view-box;
+  transform-origin: 50% 50%;
+  animation: rl-sway calc(7s * var(--rl-tempo)) ease-in-out infinite;
+}
+
+.ghost {
+  fill: currentColor;
+  fill-rule: evenodd;
+  opacity: 0.12;
+}
+
+.bloom {
+  fill: currentColor;
+  fill-rule: evenodd;
+  animation: rl-bloom-fade calc(3.6s * var(--rl-tempo)) ease-in-out infinite;
+}
+
+.reveal {
+  stroke-dasharray: 1 1;
+  stroke-dashoffset: 1;
+  animation: rl-reveal calc(3.6s * var(--rl-tempo)) cubic-bezier(0.6, 0.05, 0.35, 1) infinite;
+}
+
+.contour {
+  fill: none;
+  stroke: currentColor;
+  stroke-width: calc(var(--rl-unit) * 0.9px);
+  stroke-linejoin: round;
+  opacity: 0.3;
+}
+
+.spark {
+  fill: none;
+  stroke: currentColor;
+  stroke-width: calc(var(--rl-unit) * 2.1px);
+  stroke-linecap: round;
+  stroke-linejoin: round;
+  stroke-dasharray: 9 91;
+  animation: rl-run calc(2.6s * var(--rl-tempo)) linear infinite;
+  filter: drop-shadow(0 0 calc(var(--rl-unit) * 2.5px) currentColor);
+}
+
+.sparkEcho {
+  stroke-width: calc(var(--rl-unit) * 1.4px);
+  stroke-dasharray: 4 96;
+  opacity: 0.65;
+  animation-duration: calc(4.1s * var(--rl-tempo));
+  animation-direction: reverse;
+  filter: none;
+}
+
+/* At icon size the contour is noise: a stronger ghost and one bolder spark read better. */
+.compact .ghost {
+  opacity: 0.4;
+}
+
+.compact .spark {
+  stroke-width: calc(var(--rl-unit) * 1.7px);
+  stroke-dasharray: 14 86;
+  filter: none;
+}
+
+@keyframes rl-run {
+  to { stroke-dashoffset: -100; }
+}
+
+/* draw out from the centre, hold open, then let the petals go */
+@keyframes rl-reveal {
+  0% { stroke-dashoffset: 1; }
+  52% { stroke-dashoffset: 0; }
+  100% { stroke-dashoffset: 0; }
+}
+
+@keyframes rl-bloom-fade {
+  0%, 60% { opacity: 0.62; }
+  96%, 100% { opacity: 0; }
+}
+
+@keyframes rl-sway {
+  0%, 100% { transform: rotate(-5deg) scale(0.97); }
+  50% { transform: rotate(4deg) scale(1.03); }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .body, .bloom, .reveal, .spark {
+    animation: none;
+  }
+  .reveal { stroke-dashoffset: 0; }
+  .bloom { opacity: 0.7; }
+  .spark, .contour { display: none; }
+}

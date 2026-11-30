@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { motion, AnimatePresence } from 'framer-motion';
 import { Link } from 'react-router-dom';
 import { X, Loader2, ShieldCheck } from 'lucide-react';
@@ -8,7 +8,7 @@ import { WITHDRAWAL_WAIVER_VERSION } from '@/data/legal';
 
 const API_URL = import.meta.env.VITE_API_URL ?? '';
 
-export type CheckoutIntent = { planKey: string; planName: string; priceLabel: string; gift?: boolean };
+export type CheckoutIntent = { planKey: string; planName: string; priceLabel: string; gift?: boolean; interval?: 'monthly' | 'yearly'; seats?: number };
 
 /**
  * Pre-checkout sheet: the express request to start the digital service immediately and
@@ -21,6 +21,16 @@ const CheckoutConsent = ({ intent, onClose, onConfirmed }:
   const [ticked, setTicked] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+
+  // Open the connection to Stripe while the user reads, so the payment page loads faster.
+  useEffect(() => {
+    if (!intent) return;
+    for (const href of ['https://checkout.stripe.com', 'https://js.stripe.com', 'https://m.stripe.network']) {
+      if (document.head.querySelector(`link[rel="preconnect"][href="${href}"]`)) continue;
+      const l = document.createElement('link'); l.rel = 'preconnect'; l.href = href; l.crossOrigin = 'anonymous';
+      document.head.appendChild(l);
+    }
+  }, [intent]);
 
   const confirm = async () => {
     if (!intent || !ticked) return;
@@ -63,7 +73,7 @@ const CheckoutConsent = ({ intent, onClose, onConfirmed }:
 
             <ul className="mt-5 space-y-2.5 font-body text-[14px] text-foreground/85 leading-relaxed">
               <li className="flex gap-3"><span className="mt-[9px] w-1.5 h-1.5 rounded-full bg-primary/70 shrink-0" />
-                {t('cc.p1')}</li>
+                {intent.gift ? t('cc.p1.gift') : t('cc.p1')}</li>
               <li className="flex gap-3"><span className="mt-[9px] w-1.5 h-1.5 rounded-full bg-primary/70 shrink-0" />
                 {t('cc.p2')}</li>
               <li className="flex gap-3"><span className="mt-[9px] w-1.5 h-1.5 rounded-full bg-primary/70 shrink-0" />

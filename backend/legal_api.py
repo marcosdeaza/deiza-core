@@ -45,7 +45,8 @@ class LegalConsent(db.Model):
 
 
 def _client_ip() -> str:
-    return (request.headers.get('X-Forwarded-For', request.remote_addr or '0.0.0.0').split(',')[0].strip())[:64]
+    # auth limits v2: nginx sets X-Real-IP from the socket; X-Forwarded-For starts with whatever the client sent
+    return (request.headers.get('X-Real-IP') or request.remote_addr or '0.0.0.0').strip()[:64]
 
 
 @legal_bp.route('/consent', methods=['POST'])

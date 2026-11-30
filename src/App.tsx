@@ -21,6 +21,7 @@ const Download = lazy(() => lazyRetry(() => import('./pages/Download')));
 const AppPage = lazy(() => lazyRetry(() => import('./pages/AppPage')));
 const Plans = lazy(() => lazyRetry(() => import('./pages/Plans')));
 const Redeem = lazy(() => lazyRetry(() => import('./pages/Redeem')));
+const JoinTeam = lazy(() => lazyRetry(() => import('./pages/JoinTeam')));
 const NotFound = lazy(() => lazyRetry(() => import('./pages/NotFound')));
 const News = lazy(() => lazyRetry(() => import('./pages/News')));
 const ApiKeys = lazy(() => lazyRetry(() => import('./pages/ApiKeys')));
@@ -135,6 +136,7 @@ const App = () => (
                   <Route path="/deiza-code" element={<Download />} />
                   <Route path="/plans" element={<Plans />} />
                   <Route path="/redeem/:code" element={<Redeem />} />
+                  <Route path="/join/:code" element={<JoinTeam />} />
                   <Route path="/s/:slug" element={<SharedArtifactPage />} />
                   <Route path="/c/:token" element={<SharedConversationPage />} />
                   <Route path="/settings" element={<SettingsPage />} />

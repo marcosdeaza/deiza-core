@@ -11,7 +11,7 @@ import { api, authHeaders, type CodeKey } from '@/services/api';
 import { Dialog, DialogContent, DialogTitle, DialogDescription } from '@/components/ui/dialog';
 import { DropdownMenu, DropdownMenuTrigger, DropdownMenuContent, DropdownMenuItem, DropdownMenuSeparator } from '@/components/ui/dropdown-menu';
 import { countdownLabel, resetDateLabel, secondsUntil } from '@/lib/usageReset';
-import { useLiquid55Live } from '@/lib/launch';
+import { useLiquid55Live, solid55Live } from '@/lib/launch';
 import { haptic, isNative } from '@/lib/native';
 
 const API_URL = import.meta.env.VITE_API_URL ?? '';
@@ -19,7 +19,8 @@ const BASE = 'https://deiza.org/api/v1';
 const DOCS = 'https://deiza.org/docs/';
 const apiModels = (live55: boolean) => [
   { id: live55 ? 'deiza-liquid-5.5' : 'deiza-liquid-5.1', note: 'default' },
-  { id: 'deiza-solid-5', note: '1M' },
+  ...(solid55Live() ? [{ id: 'deiza-solid-5.5', note: '1M' }] : []),
+  { id: 'deiza-solid-5', note: solid55Live() ? 'legacy' : '1M' },
   { id: 'deiza-gas-4.5', note: 'fast' },
   ...(live55 ? [{ id: 'deiza-liquid-5.1', note: 'legacy' }] : []),
 ];

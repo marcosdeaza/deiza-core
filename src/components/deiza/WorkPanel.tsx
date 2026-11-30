@@ -67,10 +67,19 @@ const WorkPanel = ({ chatId, shot, onShot, files, agentBusy, onClose, overlay, m
   const wheel = useRef(0);
   const wheelTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const queue = useRef<Promise<void>>(Promise.resolve());
+  const viewEpoch = useRef(0);
   const viewport = useRef<{ w: number; h: number } | null>(null);
   const sentViewport = useRef('');
 
-  useEffect(() => { setDraft(''); setError(''); }, [chatId]);
+  useEffect(() => {
+    viewEpoch.current += 1;
+    typed.current = ''; wheel.current = 0;
+    if (typeTimer.current) clearTimeout(typeTimer.current);
+    if (wheelTimer.current) clearTimeout(wheelTimer.current);
+    typeTimer.current = null; wheelTimer.current = null;
+    setDraft(''); setError(''); setEcho(''); setPointer(null); setBusy(false);
+    return () => { viewEpoch.current += 1; };
+  }, [chatId]);
   useEffect(() => () => {
     if (typeTimer.current) clearTimeout(typeTimer.current);
     if (wheelTimer.current) clearTimeout(wheelTimer.current);
@@ -92,20 +101,25 @@ const WorkPanel = ({ chatId, shot, onShot, files, agentBusy, onClose, overlay, m
 
   const act = useCallback((body: Record<string, any>) => {
     if (!chatId || local) return;
-    queue.current = queue.current.then(async () => {
+    const epoch = viewEpoch.current;
+    queue.current = queue.current.catch(() => {}).then(async () => {
+      if (epoch !== viewEpoch.current) return;
       setBusy(true);
       setError('');
       try {
         const vp = viewport.current;
         const st = await api.workBrowser(chatId, vp ? { ...body, viewport: vp } : body);
+        if (epoch !== viewEpoch.current) return;
         if (vp) sentViewport.current = `${vp.w}x${vp.h}`;
         if (st?.shot) onShot({ img: st.shot, url: st.url || '', title: st.title });
         if (st?.error) setError(String(st.error));
       } catch {
-        setError(t('ws.work.browser_error'));
+        if (epoch === viewEpoch.current) setError(t('ws.work.browser_error'));
       } finally {
-        setBusy(false);
-        if (body.action === 'type') setEcho(typed.current);
+        if (epoch === viewEpoch.current) {
+          setBusy(false);
+          if (body.action === 'type') setEcho(typed.current);
+        }
       }
     });
   }, [chatId, onShot, t, local]);

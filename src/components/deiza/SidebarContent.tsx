@@ -67,7 +67,7 @@ interface SidebarContentProps {
   modKey?: string;
 }
 
-const PLAN_LABEL: Record<string, string> = { free: 'Free', friend: 'Friend', signet: 'Signet' };
+const PLAN_LABEL: Record<string, string> = { free: 'Free', friend: 'Friend', signet: 'Signet', prueba: 'Prueba', ultra: 'Ultra', team: 'Team', company: 'Company' };
 
 /**
  * Everything inside the sidebar (mobile drawer and desktop column share it):

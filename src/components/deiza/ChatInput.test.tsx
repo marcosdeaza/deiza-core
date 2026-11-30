@@ -1,0 +1,41 @@
+import { render, screen, fireEvent, waitFor, cleanup } from '@testing-library/react';
+import { afterEach, beforeEach, it, expect, vi } from 'vitest';
+vi.mock('@/contexts/LanguageContext', () => ({ useLanguage: () => ({ t: (key: string) => key }) }));
+vi.mock('@/hooks/useHaptics', () => ({ useHaptics: () => ({ trigger: () => {} }) }));
+vi.mock('@/lib/native', () => ({ isNative: () => false }));
+vi.mock('./ModelSelector', () => ({ default: () => null }));
+vi.mock('./BarMenu', () => ({ ModeMenu: () => null }));
+vi.mock('./AudioRecorder', () => ({ default: ({ onTranscript }: any) => <button onClick={() => onTranscript('Abre el navegador')}>Dictar</button> }));
+import ChatInput from './ChatInput';
+afterEach(cleanup);
+beforeEach(() => localStorage.clear());
+const base = { model: 'liquid' as const, onModelChange: () => {}, onSend: vi.fn(), busy: true, chatId: 42 };
+it('queues while working, keeps dictation available, and clears only accepted messages', () => {
+  const queue = vi.fn().mockReturnValue(false);
+  render(<ChatInput {...base} onQueue={queue} />);
+  fireEvent.click(screen.getByText('Dictar'));
+  expect(screen.getByRole('textbox')).toHaveValue('Abre el navegador');
+  fireEvent.click(screen.getByLabelText('ci.queue.add'));
+  expect(queue).toHaveBeenCalledWith('Abre el navegador', undefined);
+  expect(screen.getByRole('textbox')).toHaveValue('Abre el navegador');
+  queue.mockReturnValue(true);
+  fireEvent.click(screen.getByLabelText('ci.queue.add'));
+  expect(screen.getByRole('textbox')).toHaveValue('');
+});
+it('hard-disabled composers cannot submit through the busy path', () => {
+  const queue = vi.fn();
+  render(<ChatInput {...base} disabled onQueue={queue} restoredValue="No enviar" />);
+  fireEvent.click(screen.getByLabelText('ci.queue.add'));
+  expect(queue).not.toHaveBeenCalled();
+});
+it('a failed Send now preserves the draft, and a successful one clears it', async () => {
+  const immediate = vi.fn().mockResolvedValue(false);
+  render(<ChatInput {...base} onQueue={() => true} onSteer={immediate} restoredValue="Corrige la portada" />);
+  fireEvent.click(screen.getByText('ci.send_now'));
+  await waitFor(() => expect(immediate).toHaveBeenCalledOnce());
+  expect(screen.getByRole('textbox')).toHaveValue('Corrige la portada');
+  immediate.mockResolvedValue(true);
+  await waitFor(() => expect(screen.getByText('ci.send_now')).not.toBeDisabled());
+  fireEvent.click(screen.getByText('ci.send_now'));
+  await waitFor(() => expect(screen.getByRole('textbox')).toHaveValue(''));
+});

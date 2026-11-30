@@ -6,6 +6,7 @@ import {
 import { useLanguage } from '@/contexts/LanguageContext';
 import { assetUrl } from '@/services/api';
 import type { WorkState } from '@/lib/workTypes';
+import RoseLoader from './RoseLoader';
 
 const ICONS: Record<string, typeof Search> = {
   web_search: Search, browser_open: Globe, browser_read: BookOpen, browser_click: MousePointerClick,
@@ -57,7 +58,7 @@ const WorkTrace = ({ work, live, thinking, onOpenComputer }: Props) => {
         >
           <span className="relative flex items-center justify-center w-4 h-4 shrink-0">
             {live
-              ? <Loader2 className="w-3.5 h-3.5 animate-spin text-primary" />
+              ? <RoseLoader size={16} />
               : <span className="w-2 h-2 rounded-[2px] bg-primary/80" />}
           </span>
           <span className="text-[11px] uppercase tracking-[0.14em] text-primary/90 shrink-0">Work</span>

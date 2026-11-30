@@ -1,3 +1,6 @@
+import { sseData } from '@/lib/sse';
+import { gas55Live } from '@/lib/gas55Launch';
+
 const API_URL = import.meta.env.VITE_API_URL ?? '';
 const MAX_FILE_SIZE = 10 * 1024 * 1024;
 const MAX_REQUEST_SIZE = 96 * 1024 * 1024;
@@ -52,16 +55,21 @@ export const authHeaders = (): Record<string, string> => {
 };
 
 /** Per-user chat preferences kept in localStorage and sent with every message. */
-export const userChatPrefs = (): { chain_fallback: boolean; custom_instructions?: string; effort?: string } => {
+export const userChatPrefs = (model?: string): { chain_fallback: boolean; custom_instructions?: string; effort?: string; reasoning_effort?: string } => {
+  const gas = model === 'gas' || model === 'fast';
+  const gas55 = gas && gas55Live();
+  const legacyGas = model === 'gas45' || (gas && !gas55);
   let chain = true;
   let custom = '';
   let effort = '';  // deiza auto v1
   try {
     chain = localStorage.getItem('deiza-chain-fallback') !== 'false';
     custom = (localStorage.getItem('deiza-initial-prompt') || '').trim().slice(0, 2000);
-    effort = localStorage.getItem('deiza:effort') || '';
+    effort = localStorage.getItem(gas55 ? 'deiza:effort:gas55' : 'deiza:effort') || (gas55 ? 'low' : '');
   } catch { /* storage unavailable */ }
-  return { chain_fallback: chain, ...(custom ? { custom_instructions: custom } : {}), ...(effort ? { effort } : {}) };
+  if (gas55 && !['low', 'medium', 'high', 'max'].includes(effort)) effort = 'low';
+  if (legacyGas) effort = '';
+  return { chain_fallback: chain, ...(custom ? { custom_instructions: custom } : {}), ...(effort ? { effort, reasoning_effort: effort } : {}) };
 };
 
 export interface CustomSkill {
@@ -80,6 +88,9 @@ export interface User {
   avatar_url?: string;
   plan?: string;
 }
+
+/** rewind v1: answer a stored user message again, or keep the thread up to a message id (0 = none) */
+export type ChatRewind = { regenerate_of: number; edit_after?: undefined } | { edit_after: number; regenerate_of?: undefined };
 
 export interface Message {
   id: number;
@@ -354,7 +365,7 @@ class APIService {
   async sendMessage(
     message: string,
     chatId?: number,
-    model: 'gas' | 'liquid' | 'solid' | 'fast' | 'pro' | 'ultra' = 'liquid',
+    model: 'gas' | 'gas45' | 'liquid' | 'solid' | 'fast' | 'pro' | 'ultra' = 'liquid',
     files: any[] = [],
     language: string = 'en'
   ): Promise<{
@@ -368,9 +379,11 @@ class APIService {
       body: JSON.stringify({
         message,
         chat_id: chatId,
-        model,
+        model: model === 'gas45' ? 'gas' : model,
+        model_variant: model === 'gas45' ? 'gas45' : undefined,
         files,
         language,
+        ...userChatPrefs(model),
       }),
     });
   }
@@ -470,13 +483,18 @@ class APIService {
     const controller = new AbortController();
     let aborted = false;
     let completed = false;
-    const watchdog = setTimeout(() => {
-      if (!completed && !aborted) {
-        aborted = true;
-        controller.abort();
-        onError('stream_timeout');
-      }
-    }, 120000);
+    let watchdog: ReturnType<typeof setTimeout>;
+    const kickDemo = () => {
+      clearTimeout(watchdog);
+      watchdog = setTimeout(() => {
+        if (!completed && !aborted) {
+          aborted = true;
+          controller.abort();
+          onError('stream_timeout');
+        }
+      }, 150000);
+    };
+    kickDemo();
 
     const tryStream = async () => {
       try {
@@ -484,35 +502,24 @@ class APIService {
           method: 'POST',
           credentials: 'include',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ message, history, language, model }),
+          // demo images v1: up to three photos travel inline (the demo has no account to upload to)
+          body: JSON.stringify({ message, history, language, model,
+            files: (files || []).filter(f => f && f.is_image && f.raw_bytes).slice(0, 3)
+              .map(f => ({ name: f.name, mime_type: f.mime_type, raw_bytes: f.raw_bytes, is_image: true })) }),
           signal: controller.signal,
         });
 
         if (!resp.ok) throw new Error(await this.buildError(resp));
 
-        const reader = resp.body!.getReader();
-        const decoder = new TextDecoder();
-        let buffer = '';
-        while (true) {
-          const { done, value } = await reader.read();
-          if (done) break;
-          buffer += decoder.decode(value, { stream: true });
-          const lines = buffer.split('\n');
-          buffer = lines.pop() || '';
-          for (const line of lines) {
-            if (!line.startsWith('data:')) continue;
-            const data = line.slice(5).trim();
-            try {
-              const parsed = JSON.parse(data);
+        if (!resp.body) throw new Error('stream_unavailable');
+        for await (const data of sseData(resp.body.getReader(), kickDemo)) {
+          let parsed: any;
+          try { parsed = JSON.parse(data); } catch { continue; }
               if (parsed.error) throw new Error(parsed.error);
               if (parsed.chunk) onChunk(parsed.chunk);
               if (parsed.images && onImages) onImages(parsed.images);
               if (parsed.sources && onSources) onSources(parsed.sources);
               if (parsed.done) { completed = true; clearTimeout(watchdog); onDone(parsed.artifact); return; }
-            } catch (parseErr: any) {
-              if (parseErr.message && !parseErr.message.includes('JSON')) throw parseErr;
-            }
-          }
         }
         // The server closed the connection WITHOUT sending "done" — treat as an error
         // so the UI is never left stuck in the loading state (input permanently disabled).
@@ -530,13 +537,13 @@ class APIService {
     };
 
     tryStream();
-    return () => { aborted = true; controller.abort(); };
+    return () => { aborted = true; clearTimeout(watchdog); controller.abort(); };
   }
 
   streamMessage(
     message: string,
     chatId: number | undefined,
-    model: 'gas' | 'liquid' | 'solid' | 'liquid45' | 'liquid51' | 'fast' | 'pro' | 'ultra' = 'liquid',
+    model: 'gas' | 'gas45' | 'liquid' | 'solid' | 'liquid45' | 'liquid51' | 'solid5' | 'fast' | 'pro' | 'ultra' = 'liquid',
     language: string = 'en',
     onChunk: (chunk: string) => void,
     onDone: (chatId: number, artifact?: any, msgId?: number) => void,
@@ -555,7 +562,9 @@ class APIService {
     /** deiza work v1: live Work events (steps, plan, files, browser frames) */
     onWork?: (ev: any) => void,
     /** image forge v1: an image is being generated with this aspect ratio (e.g. "9:16") */
-    onImagePending?: (pending: { aspect: string; started?: number }) => void,
+    onImagePending?: (pending: { aspect: string; started?: number; kind?: 'image' | 'video' }) => void,
+    /** rewind v1: edit a message / regenerate an answer — the server drops the later turns first */
+    rewind?: ChatRewind,
   ): () => void {
     const controller = new AbortController();
     let aborted = false;
@@ -585,11 +594,13 @@ class APIService {
         const requestBody = JSON.stringify({
           message, chat_id: chatId, language, files, mode, agent_type: agentType, project_id: projectId ?? undefined,
           // Earlier Liquid generations retain Liquid tier accounting.
-          model: model === 'liquid45' || model === 'liquid51' ? 'liquid' : model,
-          model_variant: model === 'liquid45' || model === 'liquid51' ? model : undefined,
-          ...userChatPrefs(),
+          model: model === 'gas45' ? 'gas' : model === 'liquid45' || model === 'liquid51' ? 'liquid' : model === 'solid5' ? 'solid' : model,
+          model_variant: model === 'gas45' || model === 'liquid45' || model === 'liquid51' || model === 'solid5' ? model : undefined,
+          ...userChatPrefs(model),
           // local browser v1: Deiza for desktop runs Work's browser on this computer
           ...(hasLocalBrowser() ? { local_browser: true } : {}),
+          ...(rewind?.regenerate_of !== undefined ? { regenerate_of: rewind.regenerate_of }
+            : rewind?.edit_after !== undefined ? { edit_after: rewind.edit_after } : {}),
         });
         // Count UTF-8 bytes, including base64 attachments and JSON overhead.
         if (new Blob([requestBody]).size > MAX_REQUEST_SIZE) throw new Error('toolarge');
@@ -603,22 +614,11 @@ class APIService {
         if (!resp.ok) throw new Error(await this.buildError(resp));
         connected = true; // stream-recovery v1
 
-        const reader = resp.body!.getReader();
-        const decoder = new TextDecoder();
-        let buffer = '';
+        if (!resp.body) throw new Error('stream_unavailable');
         let resolvedChatId = chatId;
-        while (true) {
-          const { done, value } = await reader.read();
-          if (done) break;
-          kick();
-          buffer += decoder.decode(value, { stream: true });
-          const lines = buffer.split('\n');
-          buffer = lines.pop() || '';
-          for (const line of lines) {
-            if (!line.startsWith('data:')) continue;
-            const data = line.slice(5).trim();
-            try {
-              const parsed = JSON.parse(data);
+        for await (const data of sseData(resp.body.getReader(), kick)) {
+          let parsed: any;
+          try { parsed = JSON.parse(data); } catch { continue; }
               if (parsed.error) throw new Error(parsed.error);
               if (parsed.chat_id) {
                 const isNew = !chatId && resolvedChatId !== parsed.chat_id;
@@ -633,10 +633,6 @@ class APIService {
               if (parsed.work && onWork) onWork(parsed.work);
               if (parsed.image_pending && onImagePending) onImagePending(parsed.image_pending);
               if (parsed.done) { completed = true; clearWatchdog(); onDone(resolvedChatId!, parsed.artifact, parsed.msg_id); return; }
-            } catch (parseErr: any) {
-              if (parseErr.message && !parseErr.message.includes('JSON')) throw parseErr;
-            }
-          }
         }
         // The server closed the connection WITHOUT sending "done" — treat as an error
         // so the UI is never left stuck in the loading state (input permanently disabled).
@@ -660,7 +656,7 @@ class APIService {
     };
 
     tryStream();
-    return () => { aborted = true; controller.abort(); };
+    return () => { aborted = true; clearWatchdog(); controller.abort(); };
   }
 
   // Read-only conversation sharing (snapshot frozen at share time)

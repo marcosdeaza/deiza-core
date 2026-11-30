@@ -4,11 +4,12 @@ import logging
 import os
 import re
 import urllib.parse
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, wait
 import urllib.request
 from datetime import datetime, timezone
 
 from ai_service import get_ai_service
+from gas55 import gas55_enabled, gas55_engine
 
 logger = logging.getLogger("deiza.search")
 
@@ -16,6 +17,8 @@ import os
 import requests as _rq_code
 import hashlib
 import redis
+
+_SEARCH_POOL = ThreadPoolExecutor(max_workers=12, thread_name_prefix="deiza-search")
 
 # the model endpoint config for Gas 4.5 & Liquid
 CODE_API_URL = os.getenv("CODE_API_URL", "")
@@ -37,9 +40,9 @@ def _get_cached_search(query: str, custom_urls: list, language: str):
         return None
     try:
         norm = (query or "").strip().lower()
-        key_raw = f"{norm}:{sorted(custom_urls or [])}:{language}"
+        key_raw = f"{norm}:{sorted(custom_urls or [])}:{language}:gas55={gas55_enabled()}"
         h = hashlib.sha256(key_raw.encode("utf-8")).hexdigest()[:24]
-        data = r.get(f"deiza:search:v2:{h}")
+        data = r.get(f"deiza:search:v3:{h}")
         if data:
             return json.loads(data.decode("utf-8"))
     except Exception as e:
@@ -52,15 +55,31 @@ def _set_cached_search(query: str, custom_urls: list, language: str, result: dic
         return
     try:
         norm = (query or "").strip().lower()
-        key_raw = f"{norm}:{sorted(custom_urls or [])}:{language}"
+        key_raw = f"{norm}:{sorted(custom_urls or [])}:{language}:gas55={gas55_enabled()}"
         h = hashlib.sha256(key_raw.encode("utf-8")).hexdigest()[:24]
         if result.get("ai_overview") or result.get("direct_link"):
-            r.setex(f"deiza:search:v2:{h}", ttl, json.dumps(result))
+            r.setex(f"deiza:search:v3:{h}", ttl, json.dumps(result))
     except Exception as e:
         logger.debug(f"Redis cache set failed: {e}")
 
 def _call_code_gas(messages, system=None, max_tokens=1500, temperature=0.2, timeout=18):
     """Call Gas 4.5 on the model endpoint. Ultra-fast, deep reasoning."""
+    if gas55_enabled():
+        from gas55_transport import open_response
+        messages55 = ([{'role': 'system', 'content': system}] if system else []) + list(messages)
+        response = None
+        try:
+            engine = dict(gas55_engine(), read_timeout=timeout)
+            response = open_response({'model': engine['model'], 'messages': messages55,
+                                      'stream': False, 'max_tokens': min(max_tokens, 4096),
+                                      'temperature': temperature}, engine)
+            return str((response.json().get('choices') or [{}])[0].get('message', {}).get('content') or '').strip()
+        except Exception:
+            logger.warning('GAS 5.5 search synthesis unavailable')
+            return ''
+        finally:
+            if response is not None:
+                response.close()
     if not CODE_API_KEY:
         return ""
     payload_msgs = []
@@ -335,13 +354,12 @@ def _normalize_grounding_sources(raw):
     redirect_idx = [i for i, s in enumerate(raw) if _domain(s["url"]) == _GROUNDING_REDIRECT_HOST]
     resolved = {}
     if redirect_idx:
-        with ThreadPoolExecutor(max_workers=min(6, len(redirect_idx))) as ex:
-            futs = {i: ex.submit(_resolve_grounding_url, raw[i]["url"]) for i in redirect_idx}
-            for i, f in futs.items():
-                try:
-                    resolved[i] = f.result(timeout=4.5)
-                except Exception:
-                    resolved[i] = None
+        futs = {i: _SEARCH_POOL.submit(_resolve_grounding_url, raw[i]["url"], 1.5) for i in redirect_idx[:8]}
+        wait(list(futs.values()), timeout=2.0)
+        for i, future in futs.items():
+            resolved[i] = future.result() if future.done() and not future.exception() else None
+            if not future.done():
+                future.cancel()
 
     out, seen = [], set()
     for i, s in enumerate(raw):
@@ -355,9 +373,10 @@ def _normalize_grounding_sources(raw):
                 continue
         if _DOMAIN_LIKE.match(title) and (title.lower() == domain or domain.endswith("." + title.lower())):
             title = ""
-        if domain in seen:
+        canonical = url.split("#", 1)[0].rstrip("/")
+        if canonical in seen:
             continue
-        seen.add(domain)
+        seen.add(canonical)
         out.append({"url": url, "title": title or domain, "domain": domain})
     return out
 
@@ -507,7 +526,7 @@ _SEARCH_LANGS = {
 def _grounding_search(query, custom_urls, language, history=None, use_web=True, timeout=14):
     ai = get_ai_service()
     lang_hint = _SEARCH_LANGS.get(language, _SEARCH_LANGS["es"])
-    system = _SEARCH_SYSTEM + "\n\n---\n" + lang_hint
+    system = _SEARCH_SYSTEM + "\n\n---\n" + lang_hint + "\nFecha UTC: " + datetime.now(timezone.utc).strftime("%Y-%m-%d")
 
     contents = []
     for h in (history or [])[-10:]:
@@ -523,7 +542,7 @@ def _grounding_search(query, custom_urls, language, history=None, use_web=True, 
     contents.append({"role": "user", "parts": [{"text": msg}]})
     model_name = ai.models.get("gas", "")
 
-    data = ai._call_api(model_name, contents, system, use_web=use_web, timeout=timeout)
+    data = ai._call_api(model_name, contents, system, use_web=use_web, timeout=timeout, total_timeout=timeout, max_output_tokens=1400)
 
     sources = []
     model_overview = ""
@@ -546,31 +565,16 @@ def _grounding_search(query, custom_urls, language, history=None, use_web=True, 
     if custom_urls:
         def _is_custom(s):
             dom = (s.get("domain") or "").lower()
-            return any(c.lower() in dom for c in custom_urls)
+            return any(dom == c.lower() or dom.endswith("." + c.lower()) for c in custom_urls)
         custom_srcs = [s for s in dedup if _is_custom(s)]
         other_srcs = [s for s in dedup if not _is_custom(s)]
         for s in custom_srcs:
             s["is_indexed"] = True
         dedup = custom_srcs + other_srcs
 
-    # Gas 4.5 synthesis: ultra-fast, high IQ
-    overview = ""
-    sources_summary = "\n".join([f"- {s.get('title', '')} ({s.get('url', '')})" for s in dedup[:6]])
-    gas_prompt = f"Consulta: {query}\n\nFuentes web verificadas:\n{sources_summary}\n\nInformación preliminar:\n{model_overview[:1500]}"
-    if custom_urls:
-        gas_prompt += "\n\nSitios indexados prioritarios por el usuario: " + ", ".join(custom_urls)
-
-    gas_overview = _call_code_gas(
-        [{"role": "user", "content": gas_prompt}],
-        system=system,
-        max_tokens=800,
-        temperature=0.2,
-        timeout=8
-    )
-    if gas_overview:
-        overview = clean_text(gas_overview)
-    else:
-        overview = clean_text(model_overview)
+    # Grounding already wrote the answer with the conversation and real evidence.
+    # A second synthesis discarded follow-up context, truncated evidence and added a model round trip.
+    overview = clean_text(model_overview)
 
     primary_site = None
     m = re.search(r"SITIO_WEB:\s*(https?://\S+|[a-z0-9.-]+\.[a-z]{2,}(?:/[^\s,)]*)?)", overview, re.I)
@@ -584,7 +588,10 @@ def _grounding_search(query, custom_urls, language, history=None, use_web=True, 
         overview = re.sub(r"\s*SITIO_WEB:\s*\S+\s*$", "", overview, flags=re.I).strip()
     if not primary_site:
         primary_site = _extract_primary_from_text(overview)
-    return overview, dedup[:6], primary_site
+    # Only promote a site that the search actually returned.
+    if primary_site and not any(_domain(src['url']) == primary_site['domain'] for src in dedup):
+        primary_site = None
+    return overview, dedup[:8], primary_site
 
 
 _DATA_SOURCE = {
@@ -635,7 +642,7 @@ def _summarize_data(data, query, language, history=None, timeout=8):
     model_name = ai.models.get("gas", "")
 
     try:
-        data_resp = ai._call_api(model_name, contents, system, use_web=False, timeout=timeout)
+        data_resp = ai._call_api(model_name, contents, system, use_web=False, timeout=timeout, total_timeout=timeout, max_output_tokens=800)
         overview = "".join(p.get("text", "") for p in (data_resp.get("candidates") or [{}])[0].get("content", {}).get("parts", []))
         return clean_text(overview)
     except Exception as e:
@@ -1470,41 +1477,48 @@ def _search_images(query: str, num: int = 4, language: str = 'es') -> list:
         return []
 
 
-def _text_search(query: str, num: int = 8) -> list:
+def _text_search(query: str, num: int = 8, language: str = 'es', custom_urls=None) -> list:
     """Plain-text SearXNG results {title, url, snippet} — grounding fallback."""
     import requests as _req
     try:
-        params = {'q': query, 'format': 'json', 'language': 'es-ES'}
-        r = _req.get('http://searxng:8080/search', params=params, timeout=12)
+        if custom_urls:
+            query += ' (' + ' OR '.join('site:' + site for site in custom_urls[:6]) + ')'
+        params = {'q': query, 'format': 'json', 'language': language or 'auto', 'safesearch': 1, 'timeout_limit': 4,
+                  'engines': 'google,bing,duckduckgo,wikipedia'}
+        r = _req.get('http://searxng:8080/search', params=params, timeout=(2, 7))
         if not r.ok:
             return []
         out, seen = [], set()
-        for res in r.json().get('results', [])[:num]:
+        for res in r.json().get('results', [])[:num * 3]:
             url = (res.get('url') or '').strip()
-            if not url or url in seen or not url.startswith('http'):
+            if not url or url in seen or urllib.parse.urlparse(url).scheme not in ('http', 'https'):
                 continue
             seen.add(url)
             out.append({
                 'title': (res.get('title') or '')[:160],
                 'url': url[:400],
-                'snippet': (res.get('content') or '')[:400],
+                'snippet': re.sub(r'<[^>]+>', '', res.get('content') or '')[:600],
+                'domain': _domain(url),
             })
-        return out
+        return out[:num]
     except Exception:
         return []
 
 
-def _fallback_overview(query: str, results: list, language: str) -> str:
+def _fallback_overview(query: str, results: list, language: str, history=None) -> str:
     """Cheap overview from raw snippets when grounding is down -> synthesized with Gas 4.5."""
     lang_hint = _SEARCH_LANGS.get(language, _SEARCH_LANGS['es'])
-    system = _SEARCH_SYSTEM + "\n\n---\n" + lang_hint
+    system = _SEARCH_SYSTEM + "\n\n---\n" + lang_hint + "\nFecha UTC: " + datetime.now(timezone.utc).strftime("%Y-%m-%d")
     blocks = []
     for i, res in enumerate(results[:6], 1):
         blocks.append(f"{i}. {res.get('title', '')}\nURL: {res.get('url', '')}\n{res.get('snippet', '')}")
     user_msg = 'Consulta: ' + query + '\n\nResultados de búsqueda:\n' + '\n\n'.join(blocks)
 
-    # 1. Gas 4.5 synthesis
-    gas_res = _call_code_gas([{"role": "user", "content": user_msg}], system=system, max_tokens=600, temperature=0.2, timeout=8)
+    # Preserve the question's referents in follow-up searches, including the fallback path.
+    messages = [{'role': 'user' if h.get('role') == 'user' else 'assistant',
+                 'content': str(h.get('content') or '')[:2000]} for h in (history or [])[-10:] if h.get('content')]
+    messages.append({'role': 'user', 'content': user_msg})
+    gas_res = _call_code_gas(messages, system=system, max_tokens=600, temperature=0.2, timeout=8)
     if gas_res:
         return clean_text(gas_res)
 
@@ -1513,7 +1527,7 @@ def _fallback_overview(query: str, results: list, language: str) -> str:
     contents = [{'role': 'user', 'parts': [{'text': user_msg}]}]
     model_name = ai.models.get('gas', '')
     try:
-        data = ai._call_api(model_name, contents, system, use_web=False, timeout=12)
+        data = ai._call_api(model_name, contents, system, use_web=False, timeout=12, total_timeout=12, max_output_tokens=1000)
         overview = "".join(p.get('text', '') for p in (data.get('candidates') or [{}])[0]
                            .get('content', {}).get('parts', []))
         return clean_text(overview)
@@ -1522,11 +1536,34 @@ def _fallback_overview(query: str, results: list, language: str) -> str:
         return ''
 
 
+def normalize_sites(values):
+    sites = []
+    for value in (values or [])[:12]:
+        host = (urllib.parse.urlparse(str(value).strip() if '://' in str(value) else 'https://' + str(value).strip()).hostname or '').lower()
+        host = host.removeprefix('www.')
+        if _DOMAIN_LIKE.fullmatch(host) and host not in sites:
+            sites.append(host)
+    return sites
+
+
+def search_ttl(query):
+    return 120 if re.search(r'\b(hoy|ahora|ultima|última|ultimas|últimas|noticias|precio|cotizacion|cotización|today|now|latest|news|price|live)\b', query, re.I) else 1800
+
+
+def contextual_query(query, history):
+    # Standalone requests keep their exact query; short follow-ups inherit the last user subject.
+    if history and len(query.split()) < 9 and re.search(r'\b(y|eso|esa|ese|ellos|su|sus|alli|allí|and|it|its|their|there|what about)\b', query, re.I):
+        previous = next((str(h.get('content') or '') for h in reversed(history) if h.get('role') == 'user'), '')
+        if previous:
+            return previous[:240] + ' ' + query
+    return query
+
+
 def run_search(query, custom_urls=None, language="es", history=None, files=None):
     query = (query or "").strip()
     if _MARCOS_RX.search(query):
         return {"ai_overview": "No se facilita información personal sobre los fundadores de Deiza. Puedo ayudarte a buscar otras cosas: noticias, webs, perfiles sociales, música…", "sources": [], "primary_site": None}
-    custom_urls = [u.strip().lstrip("www.") for u in (custom_urls or []) if u and u.strip()]
+    custom_urls = normalize_sites(custom_urls)
     if not query and not files:
         return {"error": "La búsqueda no puede estar vacía"}
 
@@ -1584,15 +1621,15 @@ def run_search(query, custom_urls=None, language="es", history=None, files=None)
     _t_img = threading.Thread(target=_fetch_imgs, daemon=True)
     _t_img.start()
 
+    retrieval = _SEARCH_POOL.submit(_text_search, contextual_query(query, history), 8, language, custom_urls)
     data = detect_realtime(query, history=history)
 
     if data:
-        _img_done.wait(timeout=2.0)
         overview = _summarize_data(data, query, language, history)
         title, url, domain = _DATA_SOURCE.get(data.get("type"), ("", "", ""))
         sources = [{"url": url, "title": title, "domain": domain}] if url else []
         res = {"ai_overview": overview, "sources": sources, "data": data, "direct_link": None,
-               "primary_site": None, "images": _img_holder, "model": "gas-4.5"}
+               "primary_site": None, "images": list(_img_holder), "model": "gas-5.5" if gas55_enabled() else "gas-4.5"}
         if not history:
             _set_cached_search(query, custom_urls, language, res, ttl=300)
         return res
@@ -1603,12 +1640,16 @@ def run_search(query, custom_urls=None, language="es", history=None, files=None)
         logger.error("Grounding search failed: %s", e)
         overview, sources, primary_site = "", [], None
 
-    if not overview and not sources and not primary_site:
-        fb_results = _text_search(query)
+    if not sources:
+        overview, primary_site = "", None
+        try:
+            fb_results = retrieval.result(timeout=8)
+        except Exception:
+            fb_results = []
         if fb_results:
-            sources = [{'url': r['url'], 'title': r['title'], 'domain': _domain(r['url'])}
-                       for r in fb_results[:6]]
-            overview = _fallback_overview(query, fb_results, language)
+            sources = [dict(r, is_indexed=any(r['domain'] == c or r['domain'].endswith('.' + c) for c in custom_urls))
+                       for r in fb_results[:8]]
+            overview = _fallback_overview(query, fb_results, language, history)
             if overview:
                 primary_site = None
                 m = re.search(r"SITIO_WEB:\s*(https?://\S+|[a-z0-9.-]+\.[a-z]{2,}(?:/[^\s,)]*)?)", overview, re.I)
@@ -1631,9 +1672,18 @@ def run_search(query, custom_urls=None, language="es", history=None, files=None)
             "primary_site": None,
         }
 
-    _img_done.wait(timeout=4)
+    # Optional pictures never delay a usable answer. Enrich verified links with retrieved snippets.
+    if retrieval.done() and not retrieval.exception():
+        for source in sources:
+            match = next((row for row in retrieval.result() if row['url'].rstrip('/') == source['url'].rstrip('/')), None)
+            if match:
+                source['snippet'] = match.get('snippet', '')
+                if not source.get('title') or source.get('title') == source.get('domain'):
+                    source['title'] = match['title']
+    if primary_site and not any(_domain(row['url']) == primary_site.get('domain') for row in sources):
+        primary_site = None
     res = {"ai_overview": overview, "sources": sources, "data": None, "direct_link": None,
-           "primary_site": primary_site, "images": _img_holder, "model": "gas-4.5"}
+           "primary_site": primary_site, "images": list(_img_holder), "model": "gas-5.5" if gas55_enabled() else "gas-4.5"}
     if not history and overview:
-        _set_cached_search(query, custom_urls, language, res, ttl=3600)
+        _set_cached_search(query, custom_urls, language, res, ttl=search_ttl(query))
     return res

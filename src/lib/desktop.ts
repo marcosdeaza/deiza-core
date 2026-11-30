@@ -8,6 +8,7 @@ export interface DeizaDesktopBridge {
   platform: string;
   version: string;
   openCode: () => void;
+  openCodeTask?: (text: string) => Promise<{ ok?: boolean; error?: string }>;
   notify?: (title: string, body: string) => void;
   checkUpdate?: () => Promise<{available: boolean; version: string; notes?: string}>;
   installUpdate?: () => void;
@@ -94,15 +95,15 @@ export const DESKTOP_BASE = '/downloads/desktop/';
 // Only used if latest.json can't be read. Keep it on the release that is on the server (older
 // installers are removed), or the download buttons point at missing files.
 export const FALLBACK_RELEASE: DesktopRelease = {
-  version: '1.2.4',
+  version: '1.2.11',
   files: {
-    'mac-arm64': 'Deiza-1.2.4-mac-arm64.dmg',
-    'mac-x64': 'Deiza-1.2.4-mac-x64.dmg',
-    'win-x64': 'Deiza-1.2.4-win-x64.exe',
-    'linux-deb': 'Deiza-1.2.4-linux-amd64.deb',
-    'linux-deb-arm64': 'Deiza-1.2.4-linux-arm64.deb',
-    'linux-x64': 'Deiza-1.2.4-linux-x86_64.AppImage',
-    'linux-arm64': 'Deiza-1.2.4-linux-arm64.AppImage',
+    'mac-arm64': 'Deiza-1.2.11-mac-arm64.dmg',
+    'mac-x64': 'Deiza-1.2.11-mac-x64.dmg',
+    'win-x64': 'Deiza-1.2.11-win-x64.exe',
+    'linux-deb': 'Deiza-1.2.11-linux-amd64.deb',
+    'linux-deb-arm64': 'Deiza-1.2.11-linux-arm64.deb',
+    'linux-x64': 'Deiza-1.2.11-linux-x86_64.AppImage',
+    'linux-arm64': 'Deiza-1.2.11-linux-arm64.AppImage',
   },
 };
 

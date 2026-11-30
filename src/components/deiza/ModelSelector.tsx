@@ -2,10 +2,11 @@ import { useState, useRef, useEffect, useLayoutEffect } from 'react';
 import { motion, AnimatePresence } from 'framer-motion';
 import { ChevronDown, Lock, Check } from 'lucide-react';
 import { useLanguage } from '@/contexts/LanguageContext';
-import { solid5LaunchActive, liquid55Live, liquid55NewActive, useLiquid55Live } from '@/lib/launch';
+import { solid5LaunchActive, liquid55Live, liquid55NewActive, useLiquid55Live, solid55Live, solid55NewActive, useSolid55Live, liquid6Live, liquid6NewActive, useLiquid6Live } from '@/lib/launch';
+import { gas55Live, gas55Ready, gas55NewActive, useGas55Live } from '@/lib/gas55Launch';
 import { haptic } from '@/lib/native';
 
-export type ModelKey = 'gas' | 'liquid' | 'solid' | 'liquid51' | 'fast' | 'pro' | 'ultra';
+export type ModelKey = 'gas' | 'gas45' | 'liquid' | 'solid' | 'liquid51' | 'solid5' | 'fast' | 'pro' | 'ultra';
 /** deiza auto v1: how hard the model thinks (medium = Deiza decides per question) */
 export type Effort = 'low' | 'medium' | 'high' | 'max';
 export const EFFORTS: Effort[] = ['low', 'medium', 'high', 'max'];
@@ -37,20 +38,23 @@ interface ModelMeta {
 /** Public model lineup — Gas 4.5 · Liquid 5.1 · Solid 5. */
 export const getModels = (): ModelMeta[] => [
   {
-    key: 'gas', family: 'gas', name: 'Gas', version: '4.5',
-    plans: ['free', 'friend', 'signet'],
+    key: 'gas', family: 'gas', name: gas55Live() ? 'GAS' : 'Gas', version: gas55Live() ? '5.5' : '4.5', isNew: gas55Live(),
+    plans: ['free', 'prueba', 'friend', 'signet', 'ultra', 'team', 'company'],
   },
   {
-    key: 'liquid', family: 'liquid', name: 'Liquid', version: liquid55Live() ? '5.5' : '5.1',
-    isNew: liquid55Live(),
-    plans: ['free', 'friend', 'signet'],
+    key: 'liquid', family: 'liquid', name: 'Liquid', version: liquid6Live() ? '6' : liquid55Live() ? '5.5' : '5.1',
+    isNew: liquid6Live() || liquid55Live(),
+    plans: ['free', 'prueba', 'friend', 'signet', 'ultra', 'team', 'company'],
   },
   {
-    key: 'solid', family: 'solid', name: 'Solid', version: '5',
-    plans: ['friend', 'signet'],
+    key: 'solid', family: 'solid', name: 'Solid', version: solid55Live() ? '5.5' : '5',
+    plans: ['friend', 'signet', 'ultra', 'team', 'company'],
     isNew: true,
   },
-  ...(liquid55Live() ? [{ key: 'liquid51' as ModelKey, family: 'liquid' as Family, name: 'Liquid', version: '5.1', plans: ['free', 'friend', 'signet'], legacy: true }] : []),
+  ...(gas55Live() ? [{ key: 'gas45' as ModelKey, family: 'gas' as Family, name: 'Gas', version: '4.5', plans: ['free', 'prueba', 'friend', 'signet', 'ultra', 'team', 'company'], legacy: true }] : []),
+  ...(solid55Live() ? [{ key: 'solid5' as ModelKey, family: 'solid' as Family, name: 'Solid', version: '5', plans: ['friend', 'signet', 'ultra', 'team', 'company'], legacy: true }] : []),
+  // liquid 6 v1: the 'liquid51' slot is the previous Liquid — 5.1 until Liquid 6 launches, then 5.5 (5.1 retires)
+  ...(liquid55Live() ? [{ key: 'liquid51' as ModelKey, family: 'liquid' as Family, name: 'Liquid', version: liquid6Live() ? '5.5' : '5.1', plans: ['free', 'prueba', 'friend', 'signet', 'ultra', 'team', 'company'], legacy: true }] : []),
 ];
 
 // Vainilla was retired; a saved choice of it now opens Gas
@@ -92,17 +96,17 @@ const ModelRow = ({ m, selected, hasAccess, t, onSelect }: RowProps) => (
         <span className={`font-body text-[13px] font-semibold ${selected ? 'text-foreground' : 'text-foreground/85'}`}>
           {m.name} <span className="font-medium text-foreground/60">{m.version}</span>
         </span>
-        {m.isNew && (m.key === 'liquid' ? liquid55NewActive() : solid5LaunchActive()) && (
+        {m.isNew && (m.key === 'gas' ? gas55NewActive() : m.key === 'liquid' ? (liquid6Live() ? liquid6NewActive() : liquid55NewActive()) : solid55Live() ? solid55NewActive() : solid5LaunchActive()) && (
           <span className="font-body text-[9px] font-semibold uppercase tracking-[0.12em] text-primary/80 border border-primary/30 rounded-full px-1.5 py-[1px] leading-none">
             {t('model.new')}
           </span>
         )}
       </span>
       <span className="block font-body text-[11px] text-muted-foreground/75 leading-snug mt-0.5">
-        {t(`model.${m.key}.tag`)}
+        {t(`model.${m.key === 'gas' && gas55Live() ? 'gas55' : m.key}.tag`)}
       </span>
       <span className="hidden sm:block font-body text-[11px] text-muted-foreground/50 leading-snug mt-1 max-w-[260px]">
-        {t(`model.${m.key}.detail`)}
+        {t(`model.${m.key === 'gas' && gas55Live() ? 'gas55' : m.key}.detail`)}
       </span>
     </span>
     <span className="mt-1 shrink-0 w-4 flex justify-end">
@@ -115,7 +119,7 @@ const ModelRow = ({ m, selected, hasAccess, t, onSelect }: RowProps) => (
   </button>
 );
 
-const ModelSelector = ({ model, onModelChange, userPlan = 'free', onUpgradeClick, effort = 'medium', onEffortChange, align = 'left' }: ModelSelectorProps) => {
+const ModelSelectorInner = ({ model, onModelChange, userPlan = 'free', onUpgradeClick, effort = 'medium', onEffortChange, align = 'left' }: ModelSelectorProps) => {
   const [open, setOpen] = useState(false);
   const [showMore, setShowMore] = useState(false);
   const containerRef = useRef<HTMLDivElement>(null);
@@ -163,7 +167,11 @@ const ModelSelector = ({ model, onModelChange, userPlan = 'free', onUpgradeClick
   }, [open]);
 
   const live55 = useLiquid55Live();
+  const live6 = useLiquid6Live();
+  useSolid55Live();
+  const gasLive = useGas55Live();
   const current = resolveModel(model);
+  const supportsEffort = current.family !== 'gas' || (current.key === 'gas' && gasLive);
   useEffect(() => { if (current.legacy) setShowMore(true); }, [current.legacy]);
 
   const handleSelect = (m: ModelMeta) => {
@@ -205,7 +213,7 @@ const ModelSelector = ({ model, onModelChange, userPlan = 'free', onUpgradeClick
         <span className={`w-1.5 h-1.5 rounded-full shrink-0 ${FAMILY_DOT[current.family]}`} aria-hidden="true" />
         <span className={`font-body ${onEffortChange ? 'text-[13px]' : 'text-[12px]'} font-medium tracking-tight whitespace-nowrap`}>
           {current.name} <span className="text-foreground/55">{current.version}</span>
-          {onEffortChange && current.family !== 'gas' && (
+          {onEffortChange && supportsEffort && (
             <span className="ml-1.5 font-normal text-muted-foreground/75">{t(`effort.${effort}`)}</span>
           )}
         </span>
@@ -230,10 +238,23 @@ const ModelSelector = ({ model, onModelChange, userPlan = 'free', onUpgradeClick
             {primary.map((m, i) => (
               <div key={m.key}>
                 <ModelRow m={m} index={i} selected={m.key === current.key} hasAccess={m.plans.includes(userPlan)} t={t} onSelect={handleSelect} />
+                {m.key === 'gas' && gas55Ready() && !gasLive && (
+                  <p className="px-3 py-2 font-body text-[12px] text-muted-foreground">{t('g55.arrives')}</p>
+                )}
                 {m.key === 'liquid' && !live55 && (
                   <div aria-disabled="true" className="flex gap-3 px-3 py-2.5 rounded-xl opacity-60 text-muted-foreground">
                     <span className="mt-[7px] w-1.5 h-1.5 rounded-full bg-primary/40 shrink-0" aria-hidden="true" />
                     <p className="font-body text-[12px] leading-snug">Liquid 5.5 · {t('l55.arrives')}</p>
+                  </div>
+                )}
+                {m.key === 'liquid' && live55 && !live6 && (
+                  <div aria-disabled="true" className="flex items-start gap-3 px-3 py-2.5 rounded-xl text-muted-foreground">
+                    <span className="mt-[7px] w-1.5 h-1.5 rounded-full bg-primary/40 shrink-0" aria-hidden="true" />
+                    <span className="flex-1 min-w-0 opacity-70">
+                      <span className="block font-body text-[13px] font-semibold text-foreground/70">Liquid <span className="font-medium text-foreground/50">6</span></span>
+                      <span className="block font-body text-[11px] leading-snug mt-0.5">{t('l6.arrives')}</span>
+                    </span>
+                    <Lock className="mt-1 w-3.5 h-3.5 shrink-0 text-muted-foreground/45" aria-hidden="true" />
                   </div>
                 )}
               </div>
@@ -242,7 +263,7 @@ const ModelSelector = ({ model, onModelChange, userPlan = 'free', onUpgradeClick
             {onEffortChange && (
               <div className="border-t border-border/25 mt-1.5 pt-2 px-1.5 pb-1.5">
                 <div className="px-1.5 pb-1.5 font-body text-[10px] font-semibold uppercase tracking-[0.14em] text-muted-foreground/50">{t('effort.label')}</div>
-                {current.family === 'gas' ? (
+                {!supportsEffort ? (
                   <p className="px-1.5 pb-1 font-body text-[11.5px] text-muted-foreground/70 leading-snug">{t('effort.gas')}</p>
                 ) : (<>
                   <div className="grid grid-cols-4 gap-1 p-0.5 rounded-xl bg-muted/40" role="radiogroup" aria-label={t('effort.label')}>
@@ -260,7 +281,7 @@ const ModelSelector = ({ model, onModelChange, userPlan = 'free', onUpgradeClick
                     ))}
                   </div>
                   <p className={`px-1.5 pt-2 font-body text-[11px] leading-snug ${effort === 'max' ? 'text-amber-400/90' : 'text-muted-foreground/70'}`}>
-                    {t(`effort.${effort}.detail`)}
+                    {current.family === 'gas' ? t(`effort.gas55.${effort === 'low' ? 'low' : 'thinking'}`) : t(`effort.${effort}.detail`)}
                   </p>
                 </>)}
               </div>
@@ -303,5 +324,9 @@ const ModelSelector = ({ model, onModelChange, userPlan = 'free', onUpgradeClick
     </div>
   );
 };
+
+/** plans v4.1: Free always runs Liquid 5.1, so there is nothing to pick and no model is shown. */
+const ModelSelector = (props: ModelSelectorProps) =>
+  (props.userPlan || 'free') === 'free' ? null : <ModelSelectorInner {...props} />;
 
 export default ModelSelector;

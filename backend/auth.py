@@ -69,8 +69,39 @@ _login_attempts: dict = {}
 LOGIN_RATE_WINDOW = 300  # 5 minutes
 LOGIN_RATE_MAX = 10  # attempts per window
 
+# auth limits v2: behind nginx + Docker every request arrived from the Docker gateway, so the
+# per-IP login limit was one bucket for everybody (ten sign-ins anywhere locked out everyone),
+# the code check trusted a spoofable X-Forwarded-For, and each gunicorn worker kept its own
+# counters. nginx sets X-Real-IP from the socket address (the API only listens on 127.0.0.1).
+try:
+    import redis as _redis_lib
+    _auth_redis = _redis_lib.Redis(host=os.getenv('REDIS_HOST', 'redis'), port=int(os.getenv('REDIS_PORT', 6379)),
+                                   db=0, socket_connect_timeout=2, socket_timeout=2)
+except Exception:
+    _auth_redis = None
+
+
+def _client_ip() -> str:
+    return (request.headers.get('X-Real-IP') or request.remote_addr or '0.0.0.0').strip()[:64]
+
+
+def _shared_hit(key: str, window: int):
+    """Count one hit in a fixed window shared by every worker; None when Redis is unavailable."""
+    if _auth_redis is None:
+        return None
+    try:
+        pipe = _auth_redis.pipeline()
+        pipe.incr(key)
+        pipe.expire(key, window, nx=True)
+        return int(pipe.execute()[0])
+    except Exception:
+        return None
+
 
 def check_login_rate(ip: str) -> bool:
+    shared = _shared_hit(f'deiza:auth:rate:{ip}', LOGIN_RATE_WINDOW)
+    if shared is not None:
+        return shared <= LOGIN_RATE_MAX
     now = time.time()
     if ip not in _login_attempts:
         _login_attempts[ip] = []
@@ -98,7 +129,7 @@ def login_required(f):
 
 @auth_bp.route('/google', methods=['POST'])
 def google_auth():
-    client_ip = request.remote_addr or '0.0.0.0'
+    client_ip = _client_ip()
     if not check_login_rate(client_ip):
         return jsonify({'error': 'Too many login attempts. Please wait.'}), 429
 
@@ -216,7 +247,7 @@ BYPASS_EMAILS = {e.strip().lower() for e in os.getenv('BYPASS_EMAILS', '').split
 @auth_bp.route('/magic-link', methods=['POST'])
 def request_magic_link():
     """Generate a 6-digit OTP code for login. No email needed."""
-    client_ip = request.remote_addr or '0.0.0.0'
+    client_ip = _client_ip()
     if not check_login_rate(client_ip):
         return jsonify({'error': 'Too many attempts. Please wait.'}), 429
 
@@ -253,7 +284,7 @@ def request_magic_link():
         })
 
     # Generate 6-digit OTP — store hash (HMAC-bound to SECRET_KEY)
-    otp = f"{random.randint(0, 999999):06d}"
+    otp = f"{secrets.randbelow(1000000):06d}"  # auth limits v2: codes come from the OS CSPRNG
     secret = get_secret_key().encode()
     token_hash = _hmac.new(secret, otp.encode(), hashlib.sha256).hexdigest()
     expires_at = datetime.utcnow() + timedelta(minutes=10)
@@ -328,7 +359,7 @@ OTP_MAX_FAILURES = 5
 @auth_bp.route('/magic-link/verify', methods=['POST'])
 def verify_magic_link():
     """Verify a 6-digit OTP and log the user in."""
-    client_ip = request.headers.get('X-Forwarded-For', request.remote_addr or '0.0.0.0').split(',')[0].strip()
+    client_ip = _client_ip()
     if not check_login_rate('verify:' + client_ip):
         return jsonify({'error': 'rate'}), 429
 
@@ -346,6 +377,11 @@ def verify_magic_link():
     fails, first_ts = _otp_failures.get(user.id, (0, time.time()))
     if time.time() - first_ts > 900:
         fails, first_ts = 0, time.time()
+    if _auth_redis is not None:
+        try:
+            fails = max(fails, int(_auth_redis.get(f'deiza:auth:otpfail:{user.id}') or 0))
+        except Exception:
+            pass
     if fails >= OTP_MAX_FAILURES:
         # Burn every open code for this user: the attacker has to trigger a new email
         MagicToken.query.filter_by(user_id=user.id, used=False).update({'used': True})
@@ -357,6 +393,7 @@ def verify_magic_link():
     magic = MagicToken.query.filter_by(user_id=user.id, token_hash=token_hash, used=False).first()
 
     if not magic:
+        _shared_hit(f'deiza:auth:otpfail:{user.id}', 900)
         _otp_failures[user.id] = (fails + 1, first_ts)
         if len(_otp_failures) > 5000:
             _otp_failures.clear()
@@ -367,6 +404,11 @@ def verify_magic_link():
     magic.used = True
     db.session.commit()
     _otp_failures.pop(user.id, None)
+    if _auth_redis is not None:
+        try:
+            _auth_redis.delete(f'deiza:auth:otpfail:{user.id}')
+        except Exception:
+            pass
 
     session.permanent = True
     session['user_id'] = user.id
@@ -587,7 +629,7 @@ APPLE_AUDIENCES = {a.strip() for a in os.getenv('APPLE_CLIENT_IDS', 'org.deiza.a
 def apple_auth():
     """Sign in with Apple (iOS app): verify the identity token against Apple's public
     keys, then create/link the account by the stable Apple user id (`sub`)."""
-    client_ip = request.remote_addr or '0.0.0.0'
+    client_ip = _client_ip()
     if not check_login_rate(client_ip):
         return jsonify({'error': 'Too many login attempts. Please wait.'}), 429
     data = request.json or {}

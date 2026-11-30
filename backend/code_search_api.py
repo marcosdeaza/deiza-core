@@ -62,7 +62,8 @@ def register_code_search(app, auth_decorator):
             logger.info('code image search uid=%s %r -> %d in %.1fs', uid, query, len(results), time.time() - started)
             return jsonify({'type': 'images', 'query': query, 'results': results})
 
-        from search_service import _grounding_search, _text_search
+        from search_service import _grounding_search, _text_search, _SEARCH_POOL
+        fallback = _SEARCH_POOL.submit(_text_search, query, num, language)
         overview, sources = '', []
         try:
             overview, sources, _primary = _grounding_search(query, [], language, timeout=14)
@@ -70,6 +71,9 @@ def register_code_search(app, auth_decorator):
             logger.warning('code web search grounding failed for %r: %s', query, e)
         results = [{'title': s.get('title', ''), 'url': s.get('url', '')} for s in (sources or []) if s.get('url')]
         if not results:
-            results = _text_search(query, num)
+            try:
+                results = fallback.result(timeout=8)
+            except Exception:
+                results = []
         logger.info('code web search uid=%s %r -> %d in %.1fs', uid, query, len(results), time.time() - started)
         return jsonify({'type': 'web', 'query': query, 'answer': overview or '', 'results': results[:num]})

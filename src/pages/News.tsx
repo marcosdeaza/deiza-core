@@ -1,3 +1,4 @@
+import { useGas55Live, gas55Ready, gas55Media } from '@/lib/gas55Launch';
 import { Fragment, useEffect, useMemo, useState } from 'react';
 import { motion, AnimatePresence } from 'framer-motion';
 import { useNavigate, useSearchParams } from 'react-router-dom';
@@ -6,7 +7,7 @@ import { useLanguage } from '@/contexts/LanguageContext';
 import AmbientRose from '@/components/deiza/AmbientRose';
 import logo from '@/assets/logo.webp';
 import { NEWS, type NewsArt } from '@/data/news';
-import { useLiquid55Live } from '@/lib/launch';
+import { useLiquid55Live, useSolid55Live } from '@/lib/launch';
 import {
   SketchDrop, SketchRose, SketchLayers, SketchCode, SketchImage, SketchSearch, SketchEye, SketchLink, SketchChat,
 } from '@/components/deiza/Sketch';
@@ -26,6 +27,9 @@ const fmtDate = (iso: string, lang: string) => {
 /** /noticias — Deiza's announcements, editorial and hand-drawn. */
 const News = () => {
   const live55 = useLiquid55Live();
+  const solid55 = useSolid55Live();
+  const gasLive55 = useGas55Live();
+  const gasMedia = gas55Media(gasLive55);
   const navigate = useNavigate();
   const [params] = useSearchParams();
   const { language, t } = useLanguage();
@@ -36,8 +40,8 @@ const News = () => {
   // A modal elsewhere may have left body overflow locked — this page must scroll.
   useEffect(() => { document.body.style.overflow = ''; window.scrollTo(0, 0); }, []);
 
-  const items = useMemo(() => [...NEWS].sort((a, b) => (a.date !== b.date ? (a.date < b.date ? 1 : -1) : Number(!!a.upcoming) - Number(!!b.upcoming))), [live55]);
-  const featured = items.find(n => n.id === 'liquid55') || items[0];
+  const items = useMemo(() => [...NEWS].sort((a, b) => (a.date !== b.date ? (a.date < b.date ? 1 : -1) : Number(!!a.upcoming) - Number(!!b.upcoming))), [live55, gasLive55, solid55]);
+  const featured = items.find(n => n.id === (solid55 ? 'solid55' : gas55Ready() ? 'gas55' : 'liquid55')) || items[0];
 
   return (
     <div className="min-h-dvh bg-background">
@@ -70,11 +74,11 @@ const News = () => {
           </h1>
           <p className="font-body text-[15px] sm:text-base text-muted-foreground mt-4 max-w-xl leading-relaxed">
             {es
-              ? 'Modelos, arquitectura y decisiones de producto desde el primer DZ-4F hasta Solid 5.'
-              : 'Models, architecture and product decisions from the first DZ-4F to Solid 5.'}
+              ? (gasLive55 ? 'Modelos, arquitectura y decisiones de producto. GAS 5.5 ya está disponible en Deiza.' : 'Modelos, arquitectura y decisiones de producto. GAS 5.5 llega el 18 de octubre a las 17:00, hora peninsular.')
+              : 'Models, architecture and product decisions from the first DZ-4F to Solid 5.5.'}
           </p>
           <div className="mt-8 rounded-[28px] overflow-hidden border border-border/30 deiza-shadow-lg bg-card">
-            <img src="/art/liquid55-mural.webp" alt="" className="w-full aspect-[21/9] object-cover" loading="eager" />
+            <img src={solid55 ? '/art/solid55-moon.webp' : gas55Ready() ? gasMedia.poster : "/art/liquid55-mural.webp"} alt="" className="w-full aspect-video object-cover" loading="eager" />
           </div>
         </motion.section>
 
@@ -128,7 +132,7 @@ const News = () => {
                           className="overflow-hidden"
                         >
                           <div className="px-4 sm:px-5 pb-5">
-                            {n.hero && (
+                            {n.id === 'gas55' ? (<video controls playsInline preload="none" key={gasLive55 ? "live" : "teaser"} poster={gasMedia.poster} src={gasMedia.video} aria-label={es ? "Presentación de GAS 5.5" : "Introducing GAS 5.5"} className="mb-5 w-full rounded-2xl aspect-video bg-black" />) : n.hero && (
                               <div className="rounded-2xl overflow-hidden border border-border/30 mb-5">
                                 <img src={n.hero} alt="" className="w-full aspect-[16/9] object-cover" loading="lazy" />
                               </div>
@@ -149,9 +153,18 @@ const News = () => {
                                 </Fragment>
                               ))}
                             </div>
+                            {n.id === 'gas55' && gasLive55 && (<button onClick={() => navigate('/workspace?model=gas')} className="mt-3 inline-flex items-center gap-2 px-4 py-2 rounded-full bg-primary text-primary-foreground font-body text-sm font-medium focus-ring">{es ? 'Probar GAS 5.5' : 'Try GAS 5.5'}</button>)}
                             {n.id === 'liquid55' && live55 && (
                               <button onClick={() => navigate('/workspace?model=liquid')} className="mt-3 inline-flex items-center gap-2 px-4 py-2 rounded-full bg-primary text-primary-foreground font-body text-sm font-medium hover:brightness-110 transition focus-ring">
                                 {t('l55.try')}
+                              </button>
+                            )}
+                            {n.id === 'solid55' && solid55 && (
+                              <button
+                                onClick={() => navigate('/workspace?model=solid')}
+                                className="mt-3 inline-flex items-center gap-2 px-4 py-2 rounded-full bg-primary text-primary-foreground font-body text-sm font-medium hover:brightness-110 transition focus-ring"
+                              >
+                                {t('s55.try')}
                               </button>
                             )}
                             {n.id === 'solid-5' && (

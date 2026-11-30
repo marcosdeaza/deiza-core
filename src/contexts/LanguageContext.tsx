@@ -1,6 +1,7 @@
 import { createContext, useContext, useState, useEffect, useCallback, useMemo, useRef, ReactNode } from 'react';
 import es from '@/i18n/es.json';
 import { useLiquid55Live } from '@/lib/launch';
+import { useGas55Live } from '@/lib/gas55Launch';
 import en from '@/i18n/en.json';
 
 export type Language = 'es' | 'en' | 'zh' | 'hi' | 'ar' | 'pt' | 'ru' | 'ja' | 'de' | 'fr' | 'ko' | 'it';
@@ -97,6 +98,7 @@ function applyDocumentLanguage(lang: Language) {
 
 export const LanguageProvider = ({ children }: { children: ReactNode }) => {
   const live55 = useLiquid55Live();
+  const gasLive55 = useGas55Live();
   const [language, setLanguageState] = useState<Language>(() => detectLanguage());
   const [, force] = useState(0);
   const [loading, setLoading] = useState(() => !cache[language]);
@@ -129,13 +131,15 @@ export const LanguageProvider = ({ children }: { children: ReactNode }) => {
     if (live55 && (es as Dict)[key + '.l55']) key += '.l55';
     const dict = cache[language];
     let value = (dict && dict[key]) ?? (en as Dict)[key] ?? (es as Dict)[key] ?? key;
+    // Plans and desktop copy describe the current lineup, including translated .l55 keys.
+    if (gasLive55 && /^(pl|dk)\./.test(key)) value = value.replace(/Gas 4\.5/g, 'GAS 5.5');
     if (params) {
       for (const [k, v] of Object.entries(params)) value = value.split(`{${k}}`).join(String(v));
     }
     return value;
     // `loading` is intentionally a dependency: once the dictionary lands every consumer re-renders
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [language, loading, live55]);
+  }, [language, loading, live55, gasLive55]);
 
   const info = useMemo(() => languageInfo(language), [language]);
   const value = useMemo(() => ({ language, info, loading, setLanguage, t }), [language, info, loading, setLanguage, t]);

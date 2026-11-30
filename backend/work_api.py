@@ -120,13 +120,19 @@ def register_work(app, auth_decorator):
         chat = Chat.query.filter_by(id=chat_id, user_id=uid).first()
         if not chat:
             return jsonify({'error': 'not_found'}), 404
-        text = str((request.get_json(silent=True) or {}).get('text') or '').strip()[:8000]
+        text = str((request.get_json(silent=True) or {}).get('text') or '').strip()
+        if len(text) > 8000:
+            return jsonify({'error': 'too_long'}), 400
         if not text:
             return jsonify({'error': 'empty'}), 400
+        if not _allowed(uid):
+            return jsonify({'error': 'rate_limited'}), 429
         try:
             r = work_agent._redis()
             gen = r.get(f'deiza:gen:{chat_id}')
-            if not gen or (_json.loads(gen) or {}).get('status') != 'generating':
+            state = _json.loads(gen) if gen else {}
+            if (state.get('status') != 'generating' or state.get('mode') != 'work'
+                    or time.time() - float(state.get('ts', 0)) > 300):
                 return jsonify({'idle': True})
             work_agent.steer_push(chat_id, text)
         except Exception as e:  # noqa: BLE001

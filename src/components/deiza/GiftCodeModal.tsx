@@ -35,7 +35,7 @@ const Confetti = () => {
   );
 };
 
-const planNames: Record<string, string> = { friend: 'Friend', signet: 'Signet' };
+const planNames: Record<string, string> = { friend: 'Friend', signet: 'Signet', ultra: 'Ultra' };
 
 const GiftCodeModal = ({ code, plan, redeemUrl, onClose, language }: GiftCodeModalProps) => {
   const [copiedCode, setCopiedCode] = useState(false);

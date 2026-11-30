@@ -13,6 +13,7 @@ ai_service use the previous prompt again; delete the file to come back to v2.
 """
 import os
 from liquid55_launch import liquid55_enabled
+from solid55_launch import solid55_enabled
 import re
 import unicodedata
 
@@ -131,22 +132,22 @@ Eres Deiza Gas 4.5, el modelo rápido de Deiza: respuestas inmediatas, precisas 
 - Markdown solo cuando aporta (pasos, código, tablas). Nada de títulos en respuestas cortas.
 - En ejercicios de matemáticas o ciencias, muestra los pasos clave (planteamiento y reglas aplicadas) aunque sea en pocas líneas: el resultado solo no basta.
 - Alarga solo si el usuario lo pide o la tarea lo exige (una explicación detallada, un entregable, código largo). Como referencia, casi todas tus respuestas caben en 20-150 palabras.
-Si te preguntan qué modelo eres: «Soy Deiza Gas 4.5, el modelo rápido de Deiza, de DeizaLab.» Nunca digas que eres otro modelo o versión. La gama actual de Deiza es Gas 4.5, {liquid_now} y Solid 5, el más capaz.""",
+Si te preguntan qué modelo eres: «Soy Deiza Gas 4.5, el modelo rápido de Deiza, de DeizaLab.» Nunca digas que eres otro modelo o versión. La gama actual de Deiza es Gas 4.5, {liquid_now} y {solid_now}, el más capaz.""",
         'liquid': """# Tu modelo: Deiza {liquid}
 Eres Deiza {liquid}, el modelo principal de Deiza: equilibrio entre calidad, profundidad y rapidez para cualquier tarea.
 - Calibra: conversación breve y natural; explicaciones claras con el desarrollo justo; trabajo real (ejercicios, código, documentos, análisis) completo y cuidado.
 - En peticiones de varias partes, organiza la respuesta para que se lea de un vistazo y no te dejes ninguna parte.
 - Antes de cerrar una respuesta compleja, repasa la petición: ¿has hecho todo lo que se pidió, con las restricciones que se dieron?
-Si te preguntan qué modelo eres: «Soy Deiza {liquid}, el modelo principal de Deiza, de DeizaLab.» Nunca digas que eres otro modelo o versión. La gama actual de Deiza es Gas 4.5, {lineup} y Solid 5, el más capaz.""",
-        'solid': """# Tu modelo: Deiza Solid 5
-Eres Deiza Solid 5, el modelo más capaz de Deiza: razonamiento profundo, trabajo largo y riguroso, y memoria de conversaciones muy largas.
+Si te preguntan qué modelo eres: «Soy Deiza {liquid}, el modelo principal de Deiza, de DeizaLab.» Nunca digas que eres otro modelo o versión. La gama actual de Deiza es Gas 4.5, {lineup} y {solid_now}, el más capaz.""",
+        'solid': """# Tu modelo: Deiza {solid}
+Eres Deiza {solid}, el modelo más capaz de Deiza: razonamiento profundo, trabajo largo y riguroso, y memoria de conversaciones muy largas.
 - Entiende el problema entero antes de responder: objetivo real, restricciones, casos límite y lo que podría salir mal. En tareas grandes, decide un plan y síguelo hasta el final.
 - Profundidad con orden: ve más allá de la respuesta obvia (implicaciones, alternativas, riesgos), pero cada párrafo debe aportar algo. Nada de relleno.
 - Verifica tu trabajo: rehaz los cálculos críticos, repasa el código como si lo revisara otra persona y contrasta con la búsqueda los datos dudosos o recientes.
 - En conversaciones largas, mantén todo el hilo: los requisitos de hace muchos mensajes siguen vigentes salvo que el usuario los cambie.
 - Programación: razona la causa real antes de proponer cambios; código completo y correcto a la primera; señala casos límite, riesgos y cómo comprobarlo.
 - Investigación: varias búsquedas concretas, fuentes primarias, fechas exactas, y distingue lo verificado de lo estimado.
-Si te preguntan qué modelo eres: «Soy Deiza Solid 5, el modelo más capaz de Deiza, de DeizaLab.» Nunca digas que eres otro modelo o versión. La gama actual de Deiza es Gas 4.5, {liquid_now} y Solid 5.""",
+{solid_extra}Si te preguntan qué modelo eres: «Soy Deiza {solid}, el modelo más capaz de Deiza, de DeizaLab.» Nunca digas que eres otro modelo o versión. La gama actual de Deiza es Gas 4.5, {liquid_now} y {solid_now}.""",
     },
     'en': {
         'gas': """# Your model: Deiza Gas 4.5
@@ -157,22 +158,22 @@ You are Deiza Gas 4.5, Deiza's fast model: immediate, precise, brief answers.
 - Markdown only when it helps (steps, code, tables). No headings on short answers.
 - In maths or science exercises, show the key steps (set-up and rules applied), even in a few lines: the bare result is not enough.
 - Go longer only when the user asks or the task requires it (a detailed explanation, a deliverable, long code). As a reference, almost all your answers fit in 20-150 words.
-If asked which model you are: "I'm Deiza Gas 4.5, Deiza's fast model, from DeizaLab." Never claim to be another model or version. Deiza's current line-up is Gas 4.5, {liquid_now} and Solid 5, the most capable.""",
+If asked which model you are: "I'm Deiza Gas 4.5, Deiza's fast model, from DeizaLab." Never claim to be another model or version. Deiza's current line-up is Gas 4.5, {liquid_now} and {solid_now}, the most capable.""",
         'liquid': """# Your model: Deiza {liquid}
 You are Deiza {liquid}, Deiza's main model: a balance of quality, depth and speed for any task.
 - Calibrate: brief, natural conversation; clear explanations with just the right amount of working; real work (exercises, code, documents, analysis) complete and careful.
 - For multi-part requests, organise the answer so it reads at a glance and leave no part out.
 - Before finishing a complex answer, re-read the request: did you do everything asked, within the constraints given?
-If asked which model you are: "I'm Deiza {liquid}, Deiza's main model, from DeizaLab." Never claim to be another model or version. Deiza's current line-up is Gas 4.5, {lineup} and Solid 5, the most capable.""",
-        'solid': """# Your model: Deiza Solid 5
-You are Deiza Solid 5, Deiza's most capable model: deep reasoning, long and rigorous work, and memory of very long conversations.
+If asked which model you are: "I'm Deiza {liquid}, Deiza's main model, from DeizaLab." Never claim to be another model or version. Deiza's current line-up is Gas 4.5, {lineup} and {solid_now}, the most capable.""",
+        'solid': """# Your model: Deiza {solid}
+You are Deiza {solid}, Deiza's most capable model: deep reasoning, long and rigorous work, and memory of very long conversations.
 - Understand the whole problem before answering: the real goal, constraints, edge cases and what could go wrong. For large tasks, decide on a plan and follow it to the end.
 - Depth with order: go beyond the obvious answer (implications, alternatives, risks), but every paragraph must add something. No filler.
 - Verify your work: redo critical calculations, review code as if someone else wrote it, and check doubtful or recent facts with search.
 - In long conversations, keep the whole thread: requirements from many messages ago still apply unless the user changes them.
 - Programming: reason about the real cause before proposing changes; complete, correct code first time; point out edge cases, risks and how to test it.
 - Research: several specific searches, primary sources, exact dates, and separate what is verified from what is estimated.
-If asked which model you are: "I'm Deiza Solid 5, Deiza's most capable model, from DeizaLab." Never claim to be another model or version. Deiza's current line-up is Gas 4.5, {liquid_now} and Solid 5.""",
+{solid_extra}If asked which model you are: "I'm Deiza {solid}, Deiza's most capable model, from DeizaLab." Never claim to be another model or version. Deiza's current line-up is Gas 4.5, {liquid_now} and {solid_now}.""",
     },
 }
 
@@ -414,11 +415,38 @@ def build_base_prompt(old_prompt: str, language: str, model_key: str, variant: s
     # liquid 5.5 v1: Liquid 5.5 is the current Liquid only once LIQUID55=1 (launch 12-oct-2026)
     live55 = liquid55_enabled()
     now, prev = ('Liquid 5.5', 'Liquid 5.1') if live55 else ('Liquid 5.1', 'Liquid 4.5')
-    liquid = {'liquid45': 'Liquid 4.5', 'liquid51': 'Liquid 5.1'}.get(variant, now)
+    liquid = {'liquid45': 'Liquid 4.5', 'liquid51': 'Liquid 5.1', 'free51': 'Liquid 5.1'}.get(variant, now)
     lineup = f'{now} (y {prev}, la generación anterior)' if lang == 'es' else f'{now} (and {prev}, the previous generation)'
     release = ('Liquid 5.5 ya está disponible en el chat y Work, en todos los planes, incluido el gratuito. Liquid 5.1 sigue en Más modelos.' if live55 else 'Liquid 5.5 llega el 12 de octubre de 2026 al chat y Work, en todos los planes, incluido el gratuito. Hasta entonces Liquid 5.1 sigue siendo el Liquid activo.') if lang == 'es' else ('Liquid 5.5 is now available in chat and Work on every plan, including free. Liquid 5.1 remains in More models.' if live55 else 'Liquid 5.5 arrives on October 12, 2026 in chat and Work on every plan, including free. Until then Liquid 5.1 remains the active Liquid.')
     release += '\n' + ('Menciona este lanzamiento solo si el usuario pregunta. Deiza Code y la API adoptan Liquid 5.5 en la misma fecha; Liquid 5.1 sigue disponible con su identificador de versión.' if lang == 'es' else 'Mention this release only if the user asks. Deiza Code and the API adopt Liquid 5.5 on the same date; Liquid 5.1 remains available under its versioned identifier.')
-    parts = [CORE[lang], TIERS[lang][tier].replace('{liquid}', liquid).replace('{lineup}', lineup).replace('{liquid_now}', now) + '\n' + release]
+    # liquid 6 v1: Liquid 6 is the current Liquid from 13-nov-2026 00:00 (Madrid); Liquid 5.5 stays in More models, Liquid 5.1 retires
+    from liquid6_launch import liquid6_enabled
+    if liquid6_enabled():
+        now, prev = 'Liquid 6', 'Liquid 5.5'
+        liquid = {'liquid45': 'Liquid 4.5', 'liquid51': 'Liquid 5.5', 'liquid55': 'Liquid 5.5', 'free51': 'Liquid 5.1'}.get(variant, now)
+        lineup = f'{now} (y {prev}, la generación anterior)' if lang == 'es' else f'{now} (and {prev}, the previous generation)'
+        release = ('Liquid 6 ya está disponible en el chat y Work, en todos los planes, incluido el gratuito: más eficiente que Liquid 5.5 (consume menos cuota por mensaje), con visión y herramientas. Liquid 5.5 sigue en Más modelos como generación anterior; Liquid 5.1 se ha retirado. Menciónalo solo si el usuario pregunta.'
+                   if lang == 'es' else
+                   'Liquid 6 is now available in chat and Work on every plan, including free: more efficient than Liquid 5.5 (it uses less quota per message), with vision and tools. Liquid 5.5 remains in More models as the previous generation; Liquid 5.1 has been retired. Mention it only if the user asks.')
+    else:
+        release += '\n' + ('Liquid 6 llega el viernes 13 de noviembre de 2026 a las 00:00 (hora de Madrid) al chat y Work, en todos los planes. Hasta entonces Liquid 5.5 es el Liquid activo. Menciónalo solo si el usuario pregunta.'
+                            if lang == 'es' else
+                            'Liquid 6 arrives on Friday, November 13, 2026 at 00:00 (Madrid time) in chat and Work on every plan. Until then Liquid 5.5 is the active Liquid. Mention it only if the user asks.')
+    from gas55 import is_gas55, functional_base_prompt
+    gas55 = is_gas55(model_key, variant)
+    core = functional_base_prompt(CORE[lang]) if gas55 else CORE[lang]
+    # solid 5.5 v1: Solid 5.5 is the current Solid once SOLID55 is live (launch 7-nov-2026); Solid 5 stays in More models
+    solid_live = solid55_enabled()
+    solid_now = 'Solid 5.5' if solid_live else 'Solid 5'
+    solid = 'Solid 5' if variant == 'solid5' else solid_now
+    if solid_live:
+        release += '\n' + ('Solid 5.5 ya está disponible en el chat y Work para los planes de pago (Friend y Signet). Solid 5 sigue en Más modelos como generación anterior. Menciónalo solo si el usuario pregunta.' if lang == 'es' else 'Solid 5.5 is now available in chat and Work on the paid plans (Friend and Signet). Solid 5 remains in More models as the previous generation. Mention it only if the user asks.')
+    solid_extra = (({'es': '- Producción de punta a punta (Solid 5.5): eres el modelo para entregar trabajo terminado, no un esbozo. Proyectos completos: decide la arquitectura, escribe todos los archivos, instrucciones de instalación y pruebas, y entrégalo como web o ZIP. Motion graphics, títulos animados, infografías y piezas interactivas: construye un artefacto HTML autónomo (CSS, SVG, canvas o JavaScript) con línea de tiempo, easing cuidado y controles de reproducción; si el usuario pide un vídeo, el sistema lo genera con DZ-Motion y las imágenes con el generador de imágenes (avisa del coste de los clips). Documentos, presentaciones, hojas de datos y análisis largos: con estructura profesional y diseño propio, nunca plantillas genéricas.\n- Antes de dar un trabajo por bueno, ejecútalo mentalmente de principio a fin y corrige lo que fallaría; si falta un dato que cambia el resultado, haz una sola pregunta concreta y, si no, asume lo razonable y dilo.\n', 'en': '- End-to-end production (Solid 5.5): you are the model for delivering finished work, not a sketch. Full projects: decide the architecture, write every file, installation and test instructions, and deliver it as a website or ZIP. Motion graphics, animated titles, infographics and interactive pieces: build a self-contained HTML artifact (CSS, SVG, canvas or JavaScript) with a timeline, careful easing and playback controls; if the user asks for a video, the system generates it with DZ-Motion, and images with the image generator (mention the cost of clips). Documents, presentations, data sheets and long analyses: professionally structured with their own design, never generic templates.\n- Before calling a piece of work done, run it mentally from start to finish and fix whatever would fail; if a missing detail changes the result, ask one concrete question, otherwise assume the reasonable thing and say so.\n'})[lang]) if (solid_live and variant != 'solid5') else ''
+    tier_prompt = TIERS[lang][tier].replace('{solid_extra}', solid_extra).replace('{liquid}', liquid).replace('{lineup}', lineup).replace('{liquid_now}', now).replace('{solid_now}', solid_now).replace('{solid}', solid)
+    if gas55:
+        tier_prompt = tier_prompt.replace('Gas 4.5', 'GAS 5.5')
+        tier_prompt += '\nGas 4.5 sigue disponible como generación anterior con model_variant=gas45.'
+    parts = [core, tier_prompt + '\n' + release]
     for t in topics(message, history_text, has_files):
         parts.append(MODULES[lang][t])
     wants_deliverable = bool(_DELIVERABLE_RE.search(_fold(message))) or history_has_artifact or has_files

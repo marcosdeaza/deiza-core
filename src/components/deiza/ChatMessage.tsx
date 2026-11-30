@@ -5,14 +5,16 @@ import { EntryAnimationContext } from '@/lib/entryAnimation';
 import { useLanguage } from '@/contexts/LanguageContext';
 import { isNative, saveOrShareUrl, haptic } from '@/lib/native';
 import 'katex/dist/katex.min.css';
-import { FileText, Copy, Check, ExternalLink, Globe, FileCode, Image, Pencil, X, Loader2, Download, Share2 } from 'lucide-react';
+import { FileText, Copy, Check, ExternalLink, Globe, FileCode, Image, Pencil, X, Loader2, Download, Share2, RefreshCw } from 'lucide-react';
 import { toast } from 'sonner';
 import useLongPress from '@/hooks/useLongPress';
 import { motion, AnimatePresence } from 'framer-motion';
 import ReadAloudButton from './ReadAloudButton';
 import HandoffCard, { type Handoff } from './HandoffCard';
 import { SlideDeckCard, VideoCard, QuestionCard, QuizCard, extractQuestions, PdfDocumentCard } from './InlineMedia';
-import ImageForge, { imageBoxStyle, pigmentGround } from './ImageForge';
+import ImageForge, { imageBoxStyle, PARTICLE_GROUND } from './ImageForge';
+import ImageViewer, { type ViewerImage } from './ImageViewer';
+import RoseParticles from './RoseParticles';
 import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import remarkMath from 'remark-math';
@@ -92,6 +94,30 @@ const SyntaxHighlighterLazy = lazy(() =>
  * tables that meant every re-render (each stream chunk, each keystroke in the
  * input) reset the wrapper's scrollLeft to 0 and killed horizontal scrolling.
  */
+/** image viewer v1: a web photo inside an answer; tap to see it big. */
+const MdImage = ({ src, alt }: { src: string; alt: string }) => {
+  const [open, setOpen] = useState(false);
+  return (
+    <>
+      <img
+        src={src}
+        alt={alt}
+        loading="lazy"
+        referrerPolicy="no-referrer"
+        className="my-2.5 rounded-2xl border border-border/20 max-w-full max-h-80 object-contain bg-muted/10 cursor-zoom-in hover:opacity-95 transition-opacity"
+        onClick={() => setOpen(true)}
+        onError={e => {
+          // A dead link (hallucinated or blocked) is worse than nothing: hide it quietly
+          e.currentTarget.style.display = 'none';
+        }}
+      />
+      <AnimatePresence>
+        {open && <ImageViewer images={[{ src, name: alt }]} onClose={() => setOpen(false)} />}
+      </AnimatePresence>
+    </>
+  );
+};
+
 const MD_STATIC_COMPONENTS = {
   a({ href, children }: { href?: string; children?: React.ReactNode }) {
     return (
@@ -107,19 +133,7 @@ const MD_STATIC_COMPONENTS = {
   },
   img({ src, alt }: { src?: string; alt?: string }) {
     if (!src || !/^https?:\/\//i.test(src)) return null;
-    return (
-      <img
-        src={proxiedImage(src)}
-        alt={alt || ''}
-        loading="lazy"
-        referrerPolicy="no-referrer"
-        className="my-2.5 rounded-2xl border border-border/20 max-w-full max-h-80 object-contain bg-muted/10"
-        onError={e => {
-          // A dead link (hallucinated or blocked) is worse than nothing: hide it quietly
-          e.currentTarget.style.display = 'none';
-        }}
-      />
-    );
+    return <MdImage src={proxiedImage(src)} alt={alt || ''} />;
   },
   table({ children }: { children?: React.ReactNode }) {
     return (
@@ -176,7 +190,11 @@ interface ChatMessageProps {
   /** Fade/slide in on mount (off for messages loaded from history, so switching chats does not flash) */
   animateIn?: boolean;
   /** image forge v1: an image is on its way (aspect fixed by the server); shown until the artifact lands */
-  imagePending?: { aspect: string; started?: number; label?: string };
+  imagePending?: { aspect: string; started?: number; label?: string; kind?: 'image' | 'video' };
+  /** rewind v1: the user rewrites this message and the thread continues from it */
+  onEdit?: (messageId: string | number, text: string) => void;
+  /** rewind v1: answer the previous message again (last answer only) */
+  onRegenerate?: (messageId: string | number) => void;
 }
 
 const codeStyle: Record<string, React.CSSProperties> = {
@@ -562,47 +580,12 @@ export const WebImageGrid = ({ images }: { images: Array<{ url: string; alt?: st
         })}
       </div>
       <AnimatePresence>
-        {lightbox && typeof document !== 'undefined' && createPortal(
-          <motion.div
-            className="fixed inset-0 z-[150] flex items-center justify-center p-4 sm:p-8"
-            initial={{ opacity: 0 }}
-            animate={{ opacity: 1 }}
-            exit={{ opacity: 0 }}
-            transition={{ duration: 0.2 }}
-            onClick={() => setLightbox(null)}
-            role="dialog"
-            aria-modal="true"
-          >
-            {/* Backdrop */}
-            <motion.div className="absolute inset-0 bg-black/80 backdrop-blur-sm" aria-hidden="true" />
-            {/* Close — tap anywhere or X */}
-            <motion.button
-              className="absolute top-4 right-4 z-10 w-8 h-8 rounded-full bg-white/10 backdrop-blur-md border border-white/20 flex items-center justify-center text-white/80 hover:text-white hover:bg-white/20 transition-colors"
-              onClick={() => setLightbox(null)}
-              initial={{ opacity: 0, scale: 0.8 }}
-              animate={{ opacity: 1, scale: 1 }}
-              exit={{ opacity: 0, scale: 0.8 }}
-              transition={{ delay: 0.1 }}
-              aria-label="Close"
-            >
-              <X className="w-4 h-4" />
-            </motion.button>
-            {/* Image */}
-            <motion.img
-              src={lightbox}
-              alt=""
-              className="relative z-[1] max-w-[92vw] max-h-[88vh] rounded-xl object-contain shadow-2xl"
-              initial={{ opacity: 0, scale: 0.92 }}
-              animate={{ opacity: 1, scale: 1 }}
-              exit={{ opacity: 0, scale: 0.95 }}
-              transition={{ type: 'spring', damping: 28, stiffness: 300 }}
-              onClick={e => e.stopPropagation()}
-              referrerPolicy="no-referrer"
-              draggable={false}
-            />
-          </motion.div>,
-          document.body
-        )}
+        {lightbox && (() => {
+          const gallery = filtered.map((img, i) => ({ src: proxiedImage(img.url), name: img.alt || (img as any).title || '', i }))
+            .filter(g => loaded[g.i] && !failed[g.i]);
+          const at = Math.max(0, gallery.findIndex(g => g.src === lightbox));
+          return <ImageViewer images={gallery} index={at} onClose={() => setLightbox(null)} />;
+        })()}
       </AnimatePresence>
     </>
   );
@@ -619,63 +602,37 @@ const StreamingCursor = () => (
 );
 
 /* ── File preview chip for user-attached files ── */
-const FileChip = ({ file }: { file: { name: string; mime_type?: string; is_image?: boolean; raw_bytes?: string; url?: string } }) => {
-  const [lightbox, setLightbox] = useState(false);
+/** image viewer v1: a single photo shows big with its real shape; several go in a row of tiles.
+    Tapping one opens the shared viewer with every photo of the message. */
+const FileChip = ({ file, gallery, galleryIndex = 0 }: { file: { name: string; mime_type?: string; is_image?: boolean; raw_bytes?: string; url?: string }; gallery?: ViewerImage[]; galleryIndex?: number }) => {
+  const [open, setOpen] = useState(false);
   const isImage = file.is_image || file.mime_type?.startsWith('image/');
   const ext = file.name.split('.').pop()?.toLowerCase() || '';
 
   if (isImage && (file.raw_bytes || file.url)) {
     const src = file.url || `data:${file.mime_type || 'image/png'};base64,${file.raw_bytes}`;
+    const single = !gallery || gallery.length <= 1;
     return (
       <>
-        <motion.div
-          className="relative group rounded-2xl overflow-hidden border border-border/20 bg-muted/20 cursor-zoom-in active:scale-[0.97] transition-transform"
-          style={{ maxWidth: 200 }}
-          onClick={() => setLightbox(true)}
-          role="button"
+        <motion.button
+          type="button"
+          className="relative block rounded-2xl overflow-hidden border border-border/20 bg-muted/20 cursor-zoom-in focus-ring group/chip"
+          onClick={e => { e.stopPropagation(); haptic('light'); setOpen(true); }}
           aria-label={`Ver imagen: ${file.name}`}
-          whileTap={{ scale: 0.96 }}
+          whileTap={{ scale: 0.97 }}
         >
-          <img src={src} alt={file.name} className="w-full h-28 object-cover" />
-        </motion.div>
+          <img
+            src={src}
+            alt={file.name}
+            draggable={false}
+            className={single
+              ? 'block w-auto h-auto max-w-[min(260px,68vw)] max-h-72 object-contain transition-transform duration-300 group-hover/chip:scale-[1.02]'
+              : 'block w-28 h-28 sm:w-32 sm:h-32 object-cover transition-transform duration-300 group-hover/chip:scale-[1.04]'}
+          />
+        </motion.button>
         <AnimatePresence>
-          {lightbox && typeof document !== 'undefined' && createPortal(
-            <motion.div
-              className="fixed inset-0 z-[150] flex items-center justify-center p-4 sm:p-8"
-              initial={{ opacity: 0 }}
-              animate={{ opacity: 1 }}
-              exit={{ opacity: 0 }}
-              transition={{ duration: 0.2 }}
-              onClick={() => setLightbox(false)}
-              role="dialog"
-              aria-modal="true"
-              aria-label={file.name}
-            >
-              <motion.div className="absolute inset-0 bg-black/80 backdrop-blur-sm" aria-hidden="true" />
-              <motion.button
-                className="absolute top-4 right-4 z-10 w-8 h-8 rounded-full bg-white/10 backdrop-blur-md border border-white/20 flex items-center justify-center text-white/80 hover:text-white hover:bg-white/20 transition-colors"
-                onClick={() => setLightbox(false)}
-                initial={{ opacity: 0, scale: 0.8 }}
-                animate={{ opacity: 1, scale: 1 }}
-                exit={{ opacity: 0, scale: 0.8 }}
-                transition={{ delay: 0.1 }}
-                aria-label="Close"
-              >
-                <X className="w-4 h-4" />
-              </motion.button>
-              <motion.img
-                src={src}
-                alt={file.name}
-                className="relative z-[1] max-w-[92vw] max-h-[88vh] rounded-xl object-contain shadow-2xl"
-                initial={{ opacity: 0, scale: 0.92 }}
-                animate={{ opacity: 1, scale: 1 }}
-                exit={{ opacity: 0, scale: 0.95 }}
-                transition={{ type: 'spring', damping: 28, stiffness: 300 }}
-                onClick={e => e.stopPropagation()}
-                draggable={false}
-              />
-            </motion.div>,
-            document.body
+          {open && (
+            <ImageViewer images={gallery && gallery.length ? gallery : [{ src, name: file.name }]} index={gallery && gallery.length ? galleryIndex : 0} onClose={() => setOpen(false)} />
           )}
         </AnimatePresence>
       </>
@@ -735,53 +692,26 @@ const SourcesWidget = ({ sources }: { sources: Array<{ title: string; url: strin
 /** Strip the ```artifact JSON block from displayed content (module-level so hooks can use it) */
 const _stripArtifactBlock = (txt: string) => stripArtifactBlocks(txt);
 
-/** Fullscreen lightbox for generated images — click to open, tap/Esc to close */
-const ImageLightbox = ({ src, name, onClose }: { src: string; name: string; onClose: () => void }) => {
-  const { t } = useLanguage();
-  useEffect(() => {
-    const onKey = (e: KeyboardEvent) => { if (e.key === 'Escape') onClose(); };
-    window.addEventListener('keydown', onKey);
-    document.body.style.overflow = 'hidden';
-    return () => { window.removeEventListener('keydown', onKey); document.body.style.overflow = ''; };
-  }, [onClose]);
-  if (typeof document === 'undefined') return null;
-  return createPortal(
-    <motion.div
-      className="fixed inset-0 z-[150] bg-black/85 backdrop-blur-md flex items-center justify-center p-4 sm:p-10"
-      initial={{ opacity: 0 }} animate={{ opacity: 1 }} exit={{ opacity: 0 }}
-      onClick={onClose}
-      role="dialog" aria-label={name}
-    >
-      <motion.img
-        src={src} alt={name}
-        className="max-w-full max-h-full object-contain rounded-2xl shadow-2xl"
-        initial={{ scale: 0.92, opacity: 0 }} animate={{ scale: 1, opacity: 1 }}
-        transition={{ type: 'spring', damping: 26, stiffness: 300 }}
-        onClick={e => e.stopPropagation()}
-      />
-      <div className="absolute top-4 right-4 flex items-center gap-2" onClick={e => e.stopPropagation()}>
-        <button
-          onClick={() => { haptic('light'); void saveOrShareUrl(src, name || 'imagen.png'); }}
-          className="flex items-center gap-1.5 px-4 py-2 rounded-full bg-white/10 hover:bg-white/20 text-white text-xs font-body backdrop-blur-sm transition-colors focus-ring"
-        >
-          <Download className="w-3.5 h-3.5" /> {t('artifact.download')}
-        </button>
-        <button onClick={onClose} aria-label={t('artifact.close')}
-          className="p-2 rounded-full bg-white/10 hover:bg-white/20 text-white backdrop-blur-sm transition-colors focus-ring">
-          <X className="w-4 h-4" />
-        </button>
-      </div>
-    </motion.div>,
-    document.body
-  );
-};
+/** Fullscreen viewer for generated images (image viewer v1: zoom, pan, download) */
+const ImageLightbox = ({ src, name, onClose }: { src: string; name: string; onClose: () => void }) => (
+  <ImageViewer images={[{ src, name }]} onClose={onClose} />
+);
 
-const ChatMessage = memo(({ role, content, artifact, onArtifactClick, onIterateArtifact, onShare, isStreaming, attachedFiles, images, mode, sources, handoff, messageId, canListen, onQuickReply, canReply, stopped, animateIn = true, imagePending }: ChatMessageProps) => {
+const ChatMessage = memo(({ role, content, artifact, onArtifactClick, onIterateArtifact, onShare, isStreaming, attachedFiles, images, mode, sources, handoff, messageId, canListen, onQuickReply, canReply, stopped, animateIn = true, imagePending, onEdit, onRegenerate }: ChatMessageProps) => {
   const { t, language } = useLanguage();
   const [copied, setCopied] = useState(false);
+  const [editing, setEditing] = useState(false);
+  const [draft, setDraft] = useState('');
   const [lightboxOpen, setLightboxOpen] = useState(false);
   // image forge v1: a fresh image comes into focus only once its pixels are loaded
   const [imgReady, setImgReady] = useState(!animateIn);
+  // rose particles v1: a fresh image is drawn by the swarm first ('on'), then the canvas fades ('fading')
+  const [veil, setVeil] = useState<'on' | 'fading' | 'off'>(animateIn ? 'on' : 'off');
+  useEffect(() => {
+    if (veil !== 'fading') return;
+    const id = setTimeout(() => setVeil('off'), 950);
+    return () => clearTimeout(id);
+  }, [veil]);
   // Mobile: long-press any message to copy it (native-app style)
   const longPress = useLongPress(() => {
     const text = role === 'user' ? content : _stripArtifactBlock(content);
@@ -843,18 +773,65 @@ const ChatMessage = memo(({ role, content, artifact, onArtifactClick, onIterateA
         animate={{ opacity: 1, y: 0 }}
         transition={{ duration: 0.3, ease: 'easeOut' }}
       >
-        <div className="flex flex-col items-end gap-2 max-w-[86%] sm:max-w-md">
+        <div className={`flex flex-col items-end gap-2 ${editing ? 'w-full max-w-xl' : 'max-w-[86%] sm:max-w-md'}`}>
           {/* Attached file previews above the bubble */}
           {attachedFiles && attachedFiles.length > 0 && (
             <div className="flex flex-wrap gap-2 justify-end">
-              {attachedFiles.map((f, i) => <FileChip key={i} file={f} />)}
+              {(() => {
+                const photos = attachedFiles
+                  .filter(f => (f.is_image || f.mime_type?.startsWith('image/')) && (f.url || f.raw_bytes))
+                  .map(f => ({ src: f.url || `data:${f.mime_type || 'image/png'};base64,${f.raw_bytes}`, name: f.name }));
+                let k = -1;
+                return attachedFiles.map((f, i) => {
+                  const isPhoto = (f.is_image || f.mime_type?.startsWith('image/')) && (f.url || f.raw_bytes);
+                  if (isPhoto) k += 1;
+                  return <FileChip key={i} file={f} gallery={photos} galleryIndex={isPhoto ? k : 0} />;
+                });
+              })()}
             </div>
           )}
+          {editing && onEdit ? (
+            <form
+              className="w-full rounded-[22px] rounded-br-md border border-primary/30 bg-card px-4 sm:px-5 pt-3 pb-2.5 shadow-sm"
+              onSubmit={(e) => {
+                e.preventDefault();
+                if (!draft.trim()) return;
+                setEditing(false);
+                onEdit(messageId ?? '', draft.trim());
+              }}
+            >
+              <textarea
+                autoFocus
+                value={draft}
+                onChange={(e) => setDraft(e.target.value)}
+                onFocus={(e) => { const el = e.currentTarget; el.setSelectionRange(el.value.length, el.value.length); }}
+                onKeyDown={(e) => {
+                  if (e.key === 'Escape') { e.preventDefault(); setEditing(false); }
+                  else if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) { e.preventDefault(); e.currentTarget.form?.requestSubmit(); }
+                }}
+                rows={Math.min(12, Math.max(2, draft.split('\n').length))}
+                className="w-full resize-none bg-transparent font-body text-[15px] leading-relaxed text-foreground outline-none"
+                aria-label={t('cm.edit.aria')}
+              />
+              <div className="mt-1.5 flex items-center justify-end gap-2">
+                <button type="button" onClick={() => setEditing(false)}
+                  className="px-3 py-1.5 rounded-full font-body text-[12.5px] text-muted-foreground hover:text-foreground hover:bg-muted/50 transition-colors focus-ring">
+                  {t('cm.edit.cancel')}
+                </button>
+                <button type="submit" disabled={!draft.trim()}
+                  className="px-3.5 py-1.5 rounded-full font-body text-[12.5px] bg-foreground text-background disabled:opacity-40 transition-opacity focus-ring">
+                  {t('cm.edit.send')}
+                </button>
+              </div>
+            </form>
+          ) : (
           <div className="bg-muted/55 rounded-[22px] rounded-br-md px-4 sm:px-5 py-2.5 sm:py-3 border border-border/25 shadow-sm select-text">
             <p className="font-body text-[15px] text-foreground leading-relaxed whitespace-pre-wrap break-words [overflow-wrap:anywhere]">{content}</p>
           </div>
+          )}
           {/* Copy user message button — appears on hover (desktop) like assistant responses */}
-          <div className="flex items-center gap-2 -mr-2 opacity-70 sm:opacity-0 sm:group-hover:opacity-100 transition-opacity">
+          {!editing && (
+          <div className="flex items-center gap-1 -mr-2 opacity-70 sm:opacity-0 sm:group-hover:opacity-100 focus-within:opacity-100 transition-opacity">
             <button
               onClick={() => {
                 navigator.clipboard.writeText(content);
@@ -868,7 +845,18 @@ const ChatMessage = memo(({ role, content, artifact, onArtifactClick, onIterateA
               {copied ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
               {copied ? t('cm.copied') : t('cm.copy')}
             </button>
+            {onEdit && (
+              <button
+                onClick={() => { setDraft(content); setEditing(true); haptic('light'); }}
+                className="flex items-center gap-1.5 px-2 py-1 rounded-lg text-[11px] font-body text-muted-foreground/60 hover:text-primary hover:bg-muted/40 transition-colors focus-ring"
+                aria-label={t('cm.edit.aria')}
+              >
+                <Pencil className="w-3.5 h-3.5" />
+                {t('cm.edit')}
+              </button>
+            )}
           </div>
+          )}
         </div>
       </motion.div>
       </EntryAnimationContext.Provider>
@@ -962,7 +950,7 @@ const ChatMessage = memo(({ role, content, artifact, onArtifactClick, onIterateA
 
       {imagePending && !artifact && (
         <div className="mt-4">
-          <ImageForge aspect={imagePending.aspect} started={imagePending.started} label={imagePending.label} language={language} />
+          <ImageForge aspect={imagePending.aspect} started={imagePending.started} label={imagePending.label} kind={imagePending.kind} language={language} />
         </div>
       )}
 
@@ -1090,11 +1078,12 @@ const ChatMessage = memo(({ role, content, artifact, onArtifactClick, onIterateA
           <VideoCard artifact={artifact} />
         ) : artifact.type === 'image' && (artifact.content?.startsWith('data:image') || artifact.content?.startsWith('/api/files/')) ? (
           /* Generated image (DZ-Image) — shown inline with a download action. image forge v1: with
-             its aspect known it takes the forge's box and comes into focus out of the pigments. */
+             its aspect known it takes the forge's box; rose particles v1: the forge's swarm flies
+             into the picture as a mosaic and the real image comes through as the canvas fades. */
           artifact.aspect ? (
           <div
             className="mt-4 relative group/img max-w-full rounded-2xl overflow-hidden deiza-border deiza-shadow-lg"
-            style={{ ...imageBoxStyle(artifact.aspect), background: animateIn ? pigmentGround(document.documentElement.classList.contains('dark')) : undefined }}
+            style={{ ...imageBoxStyle(artifact.aspect), background: animateIn ? PARTICLE_GROUND : undefined }}
           >
             <motion.img
               src={artifact.content}
@@ -1104,11 +1093,18 @@ const ChatMessage = memo(({ role, content, artifact, onArtifactClick, onIterateA
               onError={() => setImgReady(true)}
               initial={animateIn ? { opacity: 0, filter: 'blur(24px) saturate(0.35)', scale: 1.05 } : false}
               animate={imgReady ? { opacity: 1, filter: 'blur(0px) saturate(1)', scale: 1 } : { opacity: 0, filter: 'blur(24px) saturate(0.35)', scale: 1.05 }}
-              transition={{ duration: 1.2, ease: [0.16, 1, 0.3, 1] }}
+              transition={{ duration: veil === 'off' ? 1.2 : 0.4, ease: [0.16, 1, 0.3, 1] }}
               onClick={() => setLightboxOpen(true)}
               role="button"
               aria-label={`${t('cm.zoom')} ${artifact.name}`}
             />
+            {veil !== 'off' && (
+              <RoseParticles
+                reveal={artifact.content}
+                onRevealed={() => { setImgReady(true); setVeil('fading'); }}
+                className={`pointer-events-none transition-opacity [transition-duration:900ms] ease-out ${veil === 'fading' ? 'opacity-0' : 'opacity-100'}`}
+              />
+            )}
             <AnimatePresence>
               {lightboxOpen && (
                 <ImageLightbox src={artifact.content!} name={artifact.name} onClose={() => setLightboxOpen(false)} />
@@ -1179,6 +1175,16 @@ const ChatMessage = memo(({ role, content, artifact, onArtifactClick, onIterateA
             {copied ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
             {copied ? t('cm.copied') : t('cm.copy')}
           </button>
+          {onRegenerate && (
+            <button
+              onClick={() => { haptic('light'); onRegenerate(messageId ?? ''); }}
+              className="flex items-center gap-1.5 px-2 py-1.5 rounded-lg text-[11px] font-body text-muted-foreground/60 hover:text-primary hover:bg-muted/40 transition-colors focus-ring"
+              aria-label={t('cm.regenerate.aria')}
+            >
+              <RefreshCw className="w-3.5 h-3.5" />
+              {t('cm.regenerate')}
+            </button>
+          )}
           {canListen && cleanContent.trim().length > 0 && (
             <ReadAloudButton messageId={messageId ?? cleanContent.length} content={cleanContent} />
           )}

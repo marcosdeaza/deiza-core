@@ -1,8 +1,11 @@
 # Deiza API
 
+**GAS 5.5 launches Sunday October 18, 2026 at 17:00 Europe/Madrid.** `deiza-gas-5.5` is listed as `upcoming` with `available: false` before launch. At launch, `deiza-gas` and `gas` follow GAS 5.5 automatically. Gas 4.5 becomes `deprecated` and remains pinned as `deiza-gas-4.5`. GAS 5.5 supports a 200,000-token context, vision, tools and up to 16,384 combined output and reasoning tokens in Code/API (8,192 by default at low effort). The Gas quota multiplier remains ×0.35. It is the first Deiza Gas with adjustable effort: `low` is the default; `medium`, `high`, `ultra` and `max` enable additional reasoning. Higher effort may use more time and tokens, without changing quota multipliers. Use `/api/v1/models` for live availability.
+
+
 Liquid 5.5 activates on October 12, 2026 at 00:00 Europe/Madrid, including Deiza Code and the API. Use `deiza-liquid` to follow the active version automatically: 5.1 before that date and 5.5 afterwards, with 1,048,576 context tokens and adaptive reasoning. `deiza-liquid-5.1` pins 5.1 (262,144 tokens); `deiza-liquid-5.5` is available from launch. See `/api/v1/models` for the active catalogue.
 
-The Deiza API gives your code the same models that answer in deiza.org: **Liquid 5.1**, **Solid 5** and **Gas 4.5**. It speaks the **OpenAI Chat Completions** format, so any OpenAI SDK or compatible tool works by changing the base URL and the key.
+The Deiza API gives your code the same models that answer in deiza.org: **Liquid 5.5**, **Solid 5.5** and **Gas** (GAS 5.5 from October 18 at 17:00 Europe/Madrid; Gas 4.5 until then). It speaks the **OpenAI Chat Completions** format, so any OpenAI SDK or compatible tool works by changing the base URL and the key.
 
 | | |
 |---|---|
@@ -85,10 +88,14 @@ X-Api-Key: dz_xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
 |---|---|---|---|---|---|
 | `deiza-liquid-5.5` (from October 12) | 1,048,576 | 32,768 | yes | yes | Liquid with adaptive reasoning |
 | `deiza-liquid-5.1` (previous version) | 262,144 | 32,768 | yes | yes | Balanced and agentic: code, tools, everyday work |
-| `deiza-solid-5` | 1,048,576 | 32,768 | yes | yes | Deep reasoning, long documents, architecture, hard debugging |
-| `deiza-gas-4.5` | 131,072 | 32,768 | no | yes | Fastest and cheapest: short tasks, classification, quick answers |
+| `deiza-solid-5.5` | 1,048,576 | 32,768 | yes | yes | Deiza's most precise model: deep reasoning, complete projects, long documents, architecture, hard debugging |
+| `deiza-solid-5` | 262,144 | 32,768 | yes | yes | Previous Solid generation |
+| `deiza-gas-5.5` | 200,000 | 16,384* | yes | yes | Text, vision and adjustable effort from October 18 at 17:00 Europe/Madrid |
+| `deiza-gas-4.5` | 131,072 | 32,768 | no | yes | Previous generation: short tasks and quick answers |
 
-Aliases keep working: `deiza-liquid`, `liquid`, `deiza-omniscient` → active Liquid (5.5 from October 12); `deiza-solid`, `solid` → Solid 5; `deiza-gas`, `gas` → Gas 4.5. An unknown model returns `404 model_not_found`.
+*For GAS 5.5, the combined limit depends on effort and includes output text and reasoning.
+
+Aliases keep working: `deiza-liquid`, `liquid`, `deiza-omniscient` → active Liquid (5.5 from October 12); `deiza-solid`, `solid` → Solid 5.5 (`deiza-solid-5` stays on Solid 5); `deiza-gas`, `gas` → Gas 4.5 before October 18 at 17:00 Europe/Madrid and GAS 5.5 afterwards. An unknown model returns `404 model_not_found`.
 
 `GET /models` lists them (public, no key needed):
 
@@ -96,17 +103,20 @@ Aliases keep working: `deiza-liquid`, `liquid`, `deiza-omniscient` → active Li
 curl https://deiza.org/api/v1/models
 ```
 
-Example before launch; the active catalogue updates automatically on October 12.
+Example before the GAS 5.5 launch; availability updates automatically at the scheduled time.
 
 ```json
 {
   "data": [
     {
-      "id": "deiza-liquid-5.1", "object": "model", "owned_by": "deizalab",
-      "name": "Deiza Liquid 5.1", "default": true,
-      "context_window": 262144, "max_output_tokens": 32768,
+      "id": "deiza-gas-5.5", "object": "model", "owned_by": "deizalab",
+      "name": "Deiza GAS 5.5", "default": false,
+      "context_window": 200000, "max_output_tokens": 16384,
+      "default_max_output_tokens": 8192,
       "vision": true, "tools": true, "reasoning_effort": true,
-      "aliases": ["deiza-liquid", "liquid", "deiza-omniscient"]
+      "status": "upcoming", "available": false,
+      "available_at": "2026-10-18T17:00:00+02:00",
+      "aliases": []
     }
   ]
 }
@@ -121,14 +131,31 @@ Example before launch; the active catalogue updates automatically on October 12.
 | `messages` | array | Required. Roles `system`, `user`, `assistant`, `tool`. `content` is a string or a list of parts (`text`, `image_url`) |
 | `model` | string | Optional, defaults to `deiza-liquid` |
 | `stream` | boolean | `true` for Server-Sent Events |
-| `max_tokens` | integer | Default 16,384, maximum 32,768 |
+| `max_tokens` | integer | Limit depends on model and effort. GAS 5.5: up to 8,192 at `low`, 10,240 at `medium` and 16,384 at `high`/`ultra`/`max`; includes output and reasoning. Other models: up to 32,768 |
 | `temperature` | number | 0 to 1.5, default 0.2 |
-| `reasoning_effort` | string | `low`, `medium` or `high`. Solid thinks `high` by default; Gas always thinks briefly |
+| `reasoning_effort` | string | `low`, `medium`, `high`, `ultra` or `max`. GAS 5.5 defaults to `low` and supports higher effort; Gas 4.5 keeps its previous behavior. Solid defaults to `high` |
 | `tools` | array | Function tools in the OpenAI format, up to 64 |
 | `tool_choice` | string or object | `auto`, `none`, `required` or `{"type": "function", "function": {"name": "..."}}` |
 | `parallel_tool_calls` | boolean | Allow several tool calls in one turn |
 
 Other OpenAI parameters (`n`, `top_p`, `seed`, `response_format`, `logprobs`, ...) are accepted and ignored.
+
+### GAS 5.5 effort
+
+GAS 5.5 answers without additional reasoning at `low`, its default. `medium` allows up to 1,024 reasoning tokens; `high`, up to 4,096; `ultra` and `max`, up to 8,192. Each budget is a maximum, not guaranteed consumption, and shares the combined output limit above. These limits do not increase plan quota: more reasoning may take longer and use more tokens.
+
+Above `low` effort, use `tool_choice: "auto"` or `"none"`. Forcing a tool through `"required"` or a specific function name returns `400`. Return assistant messages with their `content` and `tool_calls` intact, followed by ordinary `tool` results; Deiza preserves tool continuity internally. If you change effort during a tool sequence, the new value applies to the next user turn.
+
+```json
+{
+  "model": "deiza-gas-5.5",
+  "reasoning_effort": "medium",
+  "max_tokens": 10240,
+  "messages": [{"role": "user", "content": "Review this function and check the edge cases."}]
+}
+```
+
+This example is available from October 18, 2026 at 17:00 Europe/Madrid.
 
 Response:
 
@@ -166,7 +193,7 @@ Lines that start with `:` are SSE comments (keep-alive pings and a final usage s
 
 ### Vision
 
-Liquid 5.1 and Solid 5 read images. Send them as `image_url` parts, with an `https://` URL or a `data:` URL:
+Liquid 5.5, Liquid 5.1, Solid 5.5 and Solid 5 read images. GAS 5.5 also supports images from launch; Gas 4.5 does not support them in Code/API. Send them as `image_url` parts, with an `https://` URL or a `data:` URL:
 
 ```json
 {
@@ -255,8 +282,9 @@ The API is included in the **Friend** and **Signet** plans (the Free plan gets `
 
 | Model | Friend | Signet |
 |---|---|---|
-| Gas 4.5 | ×0.35 | ×0.35 |
+| Gas 4.5 / GAS 5.5 | ×0.35 | ×0.35 |
 | Liquid 5.1 | ×1 | ×1 |
+| Solid 5.5 | ×1.5 | ×1.35 |
 | Solid 5 | ×2 | ×1.8 |
 
 - **Courtesy margin.** If the limit runs out while you are working (a request in the last 15 minutes), up to 12% more of the window is served so work in progress is not cut. `deiza_usage_state` and the `X-Deiza-Usage-State` header say `grace` meanwhile.
@@ -282,7 +310,7 @@ Errors use the OpenAI format, so SDKs raise the right exception:
 ```json
 {
   "error": {
-    "message": "The model 'gpt-9' does not exist. Use one of: deiza-liquid-5.1, deiza-solid-5, deiza-gas-4.5 (GET https://deiza.org/api/v1/models).",
+    "message": "The model 'gpt-9' does not exist. Use one of: deiza-liquid-5.1, deiza-solid-5.5, deiza-solid-5, deiza-gas-4.5 (GET https://deiza.org/api/v1/models).",
     "type": "not_found_error",
     "code": "model_not_found",
     "param": "model"

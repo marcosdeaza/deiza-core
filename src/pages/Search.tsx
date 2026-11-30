@@ -25,6 +25,7 @@ interface WebResult {
   url: string;
   domain: string;
   is_indexed?: boolean;
+  snippet?: string;
 }
 
 interface RealtimeData {
@@ -297,6 +298,8 @@ export default function DeizaSearch() {
   });
   const [inputQuery, setInputQuery] = useState('');
   const [loading, setLoading] = useState(false);
+  const searchAbortRef = useRef<AbortController | null>(null);
+  useEffect(() => () => searchAbortRef.current?.abort(), []);
   const [indexedSites, setIndexedSites] = useState<string[]>(() => {
     try { return JSON.parse(localStorage.getItem('deiza_indexed_sites') || '[]'); }
     catch { return []; }
@@ -518,7 +521,10 @@ export default function DeizaSearch() {
     const q = queryText.trim();
     const files = attachFiles;
     if (!q && files.length === 0) return;
-    if (loading) return;
+    if (searchAbortRef.current) return;
+    const controller = new AbortController();
+    searchAbortRef.current = controller;
+    const deadline = window.setTimeout(() => controller.abort(), 45000);
 
     haptic('light');
     setLoading(true);
@@ -554,11 +560,13 @@ export default function DeizaSearch() {
     })();
 
     try {
-      const res = await fetch('/api/search', {
+      const res = await fetch(`${API_BASE}/api/search`, {
+        signal: controller.signal, credentials: 'include',
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: { 'Content-Type': 'application/json', ...authHeaders() },
         body: JSON.stringify({ query: q, custom_urls: indexedSites, language, history, files }),
       });
+      if (!res.ok) throw new Error('search_failed');
       const data = await res.json();
 
       if (data.direct_link) {
@@ -576,6 +584,7 @@ export default function DeizaSearch() {
           url: s.url,
           domain: s.domain || s.url.replace(/^https?:\/\/(www\.)?/, '').split('/')[0],
           is_indexed: !!s.is_indexed,
+          snippet: s.snippet || '',
         }));
         const error = data.error;
         const primary = data.primary_site || null;
@@ -583,7 +592,7 @@ export default function DeizaSearch() {
           id: (Date.now() + 1).toString(),
           role: 'assistant',
           content: error ? t('search.error') : cleanText(data.ai_overview || ''),
-          webResults: sources.slice(0, 6),
+          webResults: sources.slice(0, 8),
           data: data.data || null,
           directLink: primary ? { url: primary.url, domain: primary.domain || '' } : undefined,
           images: (data.images || []).filter((im: any) => im && im.url).slice(0, 6),
@@ -599,6 +608,8 @@ export default function DeizaSearch() {
         timestamp: Date.now(),
       });
     } finally {
+      window.clearTimeout(deadline);
+      searchAbortRef.current = null;
       setLoading(false);
     }
   };
@@ -1137,10 +1148,10 @@ export default function DeizaSearch() {
                           <div className="flex items-center gap-1.5 mb-1">
                             <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-mono bg-primary/10 text-primary border border-primary/20">
                               <Zap className="w-2.5 h-2.5 text-primary" />
-                              {turn.model === 'liquid-5.1' ? 'Deiza Liquid (Visión)' : 'Deiza Gas 4.5'}
+                              {turn.model === 'liquid-5.1' ? 'Deiza Liquid (Visión)' : 'Deiza Search'}
                             </span>
                             {turn.webResults && turn.webResults.some(w => w.is_indexed) && (
-                              <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-mono bg-blue-500/10 text-blue-400 border border-blue-500/20">
+                              <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-mono bg-primary/10 text-primary border border-primary/20">
                                 Indexado
                               </span>
                             )}
@@ -1173,9 +1184,9 @@ export default function DeizaSearch() {
                               {turn.webResults.map((src, j) => {
                                 const label = src.title && src.title !== src.domain ? src.title : '';
                                 return (
-                                  <div
-                                    key={j}
-                                    onClick={() => window.open(src.url, '_blank', 'noopener,noreferrer')}
+                                  <a
+                                    key={src.url}
+                                    href={src.url} target="_blank" rel="noopener noreferrer"
                                     title={src.url}
                                     className="flex items-center gap-2.5 px-3 py-2 rounded-xl bg-card/60 border border-border/25 hover:border-primary/20 hover:bg-card transition-all min-w-0 cursor-pointer group"
                                   >
@@ -1187,24 +1198,15 @@ export default function DeizaSearch() {
                                       loading="lazy"
                                     />
                                     <span className="flex-1 min-w-0 leading-tight">
-                                      <span className="block text-[11px] truncate text-foreground/85 group-hover:text-primary transition-colors">{label || src.domain}</span>
+                                      <span className="block text-xs line-clamp-2 text-foreground/85 group-hover:text-primary transition-colors">{label || src.domain}</span>
                                       <span className="flex items-center gap-1 text-[10px] text-muted-foreground/70">
                                         <span className="truncate">{src.domain}</span>
                                         {src.is_indexed && <span className="text-[9px] text-primary font-mono">• Indexado</span>}
                                       </span>
+                                      {src.snippet && <span className="block text-[11px] leading-relaxed text-muted-foreground mt-1 line-clamp-3">{src.snippet}</span>}
                                     </span>
-                                    <button
-                                      type="button"
-                                      onClick={(e) => {
-                                        e.stopPropagation();
-                                        window.open(src.url, '_blank', 'noopener,noreferrer');
-                                      }}
-                                      className="p-1 rounded opacity-0 group-hover:opacity-100 text-muted-foreground/50 hover:text-foreground hover:bg-muted transition-all shrink-0"
-                                      title="Abrir en pestaña nueva"
-                                    >
-                                      <ExternalLink className="w-3.5 h-3.5" />
-                                    </button>
-                                  </div>
+                                    <ExternalLink className="w-3.5 h-3.5 text-muted-foreground/50 shrink-0" />
+                                  </a>
                                 );
                               })}
                             </div>

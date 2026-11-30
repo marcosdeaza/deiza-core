@@ -1,5 +1,5 @@
 import { useState, useRef, useCallback, useEffect } from 'react';
-import { ArrowUp, Plus, X, Square, FileText, Check, Briefcase, AppWindow } from 'lucide-react';
+import { ArrowUp, Plus, X, Square, FileText, Check, Briefcase, AppWindow, Code2, ListPlus } from 'lucide-react';
 import { motion, AnimatePresence } from 'framer-motion';
 import { useLanguage } from '@/contexts/LanguageContext';
 import ModelSelector, { type ModelKey, type Effort } from './ModelSelector';
@@ -12,7 +12,7 @@ import { useHaptics } from '@/hooks/useHaptics';
 import { isNative } from '@/lib/native';
 
 interface ChatInputProps {
-  onSend: (message: string, files?: any[]) => void;
+  onSend: (message: string, files?: any[]) => boolean | void;
   onStop?: () => void;
   model: ModelKey;
   onModelChange: (model: ModelKey) => void;
@@ -41,7 +41,10 @@ interface ChatInputProps {
   /** Work chats only: show or hide the computer panel (browser and files) */
   workPanel?: { open: boolean; label: string; onToggle: () => void };
   /** work continuity v1: while a Work job runs, what you write goes into it (read at its next step) */
-  onSteer?: (text: string) => void;
+  onSteer?: (text: string, files?: any[]) => Promise<boolean>;
+  onQueue?: (text: string, files?: any[]) => boolean;
+  onOpenCode?: () => void;
+  onOpenBrowser?: () => void;
 }
 
 const MAX_FILE_SIZE = 10 * 1024 * 1024;
@@ -52,7 +55,7 @@ const fmtTime = (s: number) => `${Math.floor(s / 60)}:${String(s % 60).padStart(
 const ChatInput = ({
   onSend, onStop, model, onModelChange,
   disabled, busy, chatId, restoredValue, isDemo, userPlan = 'free', onUpgradeClick,
-  variant = 'dock', onDraftChange, placeholder, effort, onEffortChange, mode, onModeChange, leftSlot, workPanel, onSteer,
+  variant = 'dock', onDraftChange, placeholder, effort, onEffortChange, mode, onModeChange, leftSlot, workPanel, onSteer, onQueue, onOpenCode, onOpenBrowser,
 }: ChatInputProps) => {
   const { t } = useLanguage();
   const { trigger: haptic } = useHaptics();
@@ -62,7 +65,9 @@ const ChatInput = ({
   const uploading = pendingUploads > 0;
   const [isDragging, setIsDragging] = useState(false);
   const [focused, setFocused] = useState(false);
+  const [sendingNow, setSendingNow] = useState(false);
   const [voiceState, setVoiceState] = useState<VoiceState>('idle');
+  const [liveText, setLiveText] = useState('');
   // Dictation on top of an existing draft: provisional (grey) text until confirmed
   const [dictPreview, setDictPreview] = useState<string | null>(null);
   const hadDraftAtStartRef = useRef(false);
@@ -92,12 +97,15 @@ const ChatInput = ({
 
   useEffect(() => {
     try {
-      const saved = localStorage.getItem(draftKey) || (!chatId ? localStorage.getItem('deiza:composer_draft') : null);
-      if (saved && !value) {
+      localStorage.removeItem('deiza:composer_draft');
+      const saved = localStorage.getItem(draftKey);
+      if (saved) {
         setValue(saved);
+      } else if (!restoredValue) {
+        setValue('');
       }
     } catch {}
-  }, [draftKey]);
+  }, [draftKey, restoredValue]);
 
   // When switching chats or starting a new chat, scope the input cleanly and reset history pointer
   const prevChatIdRef = useRef<number | null | undefined>(chatId);
@@ -106,14 +114,12 @@ const ChatInput = ({
       prevChatIdRef.current = chatId;
       promptHistoryIdxRef.current = -1;
       draftRef.current = '';
-      if (restoredValue === undefined || restoredValue === '') {
-        try {
-          const newDraftKey = chatId ? `deiza:composer_draft:${chatId}` : 'deiza:composer_draft:new';
-          const saved = localStorage.getItem(newDraftKey) || '';
-          setValue(saved);
-        } catch {
-          setValue('');
-        }
+      try {
+        const newDraftKey = chatId ? `deiza:composer_draft:${chatId}` : 'deiza:composer_draft:new';
+        const saved = localStorage.getItem(newDraftKey) || '';
+        setValue(restoredValue !== undefined && restoredValue !== '' ? restoredValue : saved);
+      } catch {
+        setValue(restoredValue || '');
       }
     }
   }, [chatId, restoredValue]);
@@ -228,6 +234,12 @@ const ChatInput = ({
   };
 
   const processFile = async (file: File) => {
+    // demo images v1: without an account the demo takes photos only (read in the browser), three per message
+    if (isDemo) {
+      const img = file.type.startsWith('image/') || /\.(png|jpe?g|gif|webp)$/i.test(file.name);
+      if (!img) { haptic('warning'); toast.error(t('ci.demo.images_only')); return; }
+      if (uploadedFiles.length >= 3) { haptic('warning'); toast.error(t('ci.demo.images_max')); return; }
+    }
     if (file.size > MAX_FILE_SIZE) {
       haptic('warning');
       toast.error(t('ci.err.size'));
@@ -301,7 +313,7 @@ const ChatInput = ({
 
   // Drag & drop files onto the composer
   const onDragEnter = (e: React.DragEvent) => {
-    if (isDemo || disabled) return;
+    if (disabled) return;
     if (!Array.from(e.dataTransfer?.types || []).includes('Files')) return;
     e.preventDefault();
     dragDepthRef.current += 1;
@@ -384,19 +396,10 @@ const ChatInput = ({
 
   const handleSubmit = () => {
     const trimmed = value.trim();
-    if (busy && onSteer && trimmed && !uploading && voiceState === 'idle') {
-      haptic('light');
-      setValue('');
-      draftRef.current = '';
-      if (textareaRef.current) textareaRef.current.style.height = 'auto';
-      try {
-        localStorage.removeItem(draftKey);
-        localStorage.removeItem('deiza:composer_draft');
-      } catch {}
-      onSteer(trimmed);
-      return;
-    }
-    if ((!trimmed && uploadedFiles.length === 0) || disabled || busy || uploading || voiceState !== 'idle') return;
+    if ((!trimmed && uploadedFiles.length === 0) || disabled || uploading || voiceState !== 'idle' || sendingNow) return;
+    const filesToSend = uploadedFiles.length > 0 ? [...uploadedFiles] : undefined;
+    const accepted = busy ? onQueue?.(trimmed, filesToSend) : onSend(trimmed, filesToSend);
+    if (accepted === false || (busy && !onQueue)) return;
     haptic('medium');
     // Record prompt in history for ArrowUp recall (guarded: storage may be corrupt)
     try {
@@ -415,7 +418,6 @@ const ChatInput = ({
     setDictPreview(null);
     transcriptionBaseRef.current = '';
     setMicStopSig(s => s + 1);
-    const filesToSend = uploadedFiles.length > 0 ? [...uploadedFiles] : undefined;
     setValue('');
     setUploadedFiles([]);
     if (fileInputRef.current) fileInputRef.current.value = '';
@@ -424,20 +426,36 @@ const ChatInput = ({
       localStorage.removeItem(draftKey);
       localStorage.removeItem('deiza:composer_draft');
     } catch {}
-    onSend(trimmed, filesToSend);
     // Keep the keyboard open on desktop for rapid follow-ups
     if (!native && window.matchMedia?.('(pointer: fine)').matches) {
       setTimeout(() => textareaRef.current?.focus(), 0);
     }
   };
 
+  const sendImmediate = async () => {
+    if (!onSteer || disabled || sendingNow || uploading || voiceState !== 'idle') return;
+    const text = value.trim();
+    const files = [...uploadedFiles];
+    if (!text && !files.length) return;
+    setSendingNow(true);
+    try {
+      if (await onSteer(text, files)) {
+        submittedRef.current = true;
+        setValue(prev => prev.trim() === text ? '' : prev);
+        setUploadedFiles(prev => prev.filter(f => !files.includes(f)));
+        try { localStorage.removeItem(draftKey); } catch {}
+      }
+    } finally { setSendingNow(false); }
+  };
+
   const getPlaceholder = () => {
-    if (busy) return onSteer ? t('ci.steer') : t('ci.thinking');
+    if (busy && onQueue) return t('ci.queue.placeholder');
+    if (busy) return t('ci.thinking');
     if (isDemo) return t('ci.demo');
     return placeholder || t('ci.placeholder');
   };
 
-  const canSend = (value.trim().length > 0 || uploadedFiles.length > 0) && voiceState === 'idle' && !uploading && !busy;
+  const canSend = (value.trim().length > 0 || uploadedFiles.length > 0) && voiceState === 'idle' && !uploading && !disabled && !sendingNow && (!busy || !!onQueue);
   const isHero = variant === 'hero';
   const isVoice = voiceState !== 'idle';
 
@@ -519,7 +537,7 @@ const ChatInput = ({
           type="file"
           onChange={handleFileChange}
           multiple
-          accept={ALLOWED_TYPES}
+          accept={isDemo ? 'image/png,image/jpeg,image/webp,image/gif' : ALLOWED_TYPES}
           className="hidden"
           tabIndex={-1}
         />
@@ -549,8 +567,12 @@ const ChatInput = ({
                 )}
                 <span className={`relative inline-flex h-2.5 w-2.5 rounded-full ${voiceState === 'recording' ? 'bg-primary' : 'bg-primary/40'}`} />
               </span>
-              <VoiceWave levelRef={levelRef} active={voiceState === 'recording'} className="flex-1 min-w-0" />
-              <span className="font-body text-xs tabular-nums text-muted-foreground shrink-0 min-w-[64px] text-right" aria-live="polite">
+              {/* live dictation v1: the words appear as they are spoken */}
+              <p className={`flex-1 min-w-0 font-body leading-relaxed whitespace-pre-wrap break-words max-h-[160px] overflow-y-auto ${liveText ? 'text-foreground/85' : 'text-muted-foreground/60'}`} style={{ fontSize: '16px' }} aria-live="polite">
+                {liveText || (voiceState === 'recording' ? t('aud.listening') : '')}
+                {voiceState === 'recording' && <span className="inline-block w-[2px] h-[1.05em] ml-0.5 -mb-[3px] bg-primary/70 animate-pulse" aria-hidden="true" />}
+              </p>
+              <span className="font-body text-xs tabular-nums text-muted-foreground shrink-0 min-w-[64px] text-right">
                 {voiceState === 'recording' ? fmtTime(recSeconds) : t('aud.transcribing')}
               </span>
             </div>
@@ -580,7 +602,9 @@ const ChatInput = ({
               {isVoice && hadDraftAtStartRef.current && (
                 <div className="flex items-center gap-3 h-8 mt-1 animate-in fade-in duration-150">
                   <span className={`w-2 h-2 rounded-full shrink-0 ${voiceState === 'recording' ? 'bg-primary animate-pulse' : 'bg-primary/40'}`} aria-hidden="true" />
-                  <VoiceWave levelRef={levelRef} active={voiceState === 'recording'} bars={28} className="flex-1 min-w-0 !h-6" />
+                  {liveText
+                    ? <p className="flex-1 min-w-0 truncate font-body text-[13px] italic text-muted-foreground/75">{liveText}</p>
+                    : <VoiceWave levelRef={levelRef} active={voiceState === 'recording'} bars={28} className="flex-1 min-w-0 !h-6" />}
                   <span className="font-body text-[11px] tabular-nums text-muted-foreground shrink-0">
                     {voiceState === 'recording' ? fmtTime(recSeconds) : t('aud.transcribing')}
                   </span>
@@ -627,7 +651,7 @@ const ChatInput = ({
           <div className="flex items-center gap-1.5 min-w-0">
             <motion.button
               onClick={handleFileClick}
-              disabled={uploading || disabled || isDemo || isVoice}
+              disabled={uploading || disabled || isVoice}
               className="flex items-center justify-center w-9 h-9 rounded-full text-muted-foreground/70 hover:text-foreground hover:bg-muted/70 transition-colors disabled:opacity-40 focus-ring shrink-0"
               title={t('ci.attach')}
               aria-label={t('ci.attach')}
@@ -637,6 +661,16 @@ const ChatInput = ({
                 ? <span className="w-4 h-4 rounded-full border-2 border-primary/30 border-t-primary animate-spin" aria-hidden="true" />
                 : <Plus className="w-5 h-5" strokeWidth={1.75} />}
             </motion.button>
+            {onOpenCode && <button type="button" onClick={onOpenCode} disabled={disabled}
+              title={t('ci.open_code')} aria-label={t('ci.open_code')}
+              className="w-9 h-9 flex items-center justify-center rounded-full text-muted-foreground/70 hover:bg-muted/70 hover:text-foreground focus-ring">
+              <Code2 className="w-[18px] h-[18px]" />
+            </button>}
+            {!workPanel && onOpenBrowser && <button type="button" onClick={onOpenBrowser} disabled={disabled}
+              title={t('ci.open_browser')} aria-label={t('ci.open_browser')}
+              className="w-9 h-9 flex items-center justify-center rounded-full text-muted-foreground/70 hover:bg-muted/70 hover:text-foreground focus-ring">
+              <AppWindow className="w-[18px] h-[18px]" />
+            </button>}
             {workPanel && (
               <motion.button
                 onClick={() => { haptic('light'); workPanel.onToggle(); }}
@@ -653,32 +687,8 @@ const ChatInput = ({
 
           </div>
 
-          {/* Action slot: mic when empty → send when there's a draft → stop while generating */}
           <div className="flex items-center gap-1.5">
-            {busy && onSteer && value.trim() && (
-              <motion.button
-                onClick={handleSubmit}
-                className="w-9 h-9 rounded-full bg-primary text-primary-foreground flex items-center justify-center hover:brightness-110 transition focus-ring shrink-0 animate-in fade-in zoom-in-75 duration-150"
-                whileTap={{ scale: 0.9 }}
-                title={t('ci.steer_send')}
-                aria-label={t('ci.steer_send')}
-              >
-                <ArrowUp className="w-4 h-4" strokeWidth={2.25} />
-              </motion.button>
-            )}
-            {busy ? (
-              <motion.button
-                onClick={() => { haptic('medium'); onStop?.(); }}
-                className="w-9 h-9 rounded-full text-foreground bg-muted flex items-center justify-center hover:bg-muted/80 transition-colors focus-ring shrink-0 animate-in fade-in zoom-in-75 duration-150"
-                whileTap={{ scale: 0.9 }}
-                title={t('ci.stop')}
-                aria-label={t('ci.stop')}
-              >
-                <Square className="w-3 h-3" fill="currentColor" />
-              </motion.button>
-            ) : (
-              <>
-                {!isDemo && (
+            {!isDemo && (
                   <AudioRecorder
                     ref={recorderRef}
                     onStart={() => {
@@ -699,28 +709,34 @@ const ChatInput = ({
                     }}
                     onStateChange={setVoiceState}
                     onLevel={(v) => { levelRef.current = v; }}
-                    disabled={disabled}
+                    onLiveText={setLiveText}
+                    disabled={disabled || sendingNow}
                     stopSignal={micStopSig}
                     size={hasDraft ? 'sm' : 'md'}
                   />
-                )}
-                {(hasDraft || isDemo) && voiceState === 'idle' && (
-                  <motion.button
-                    onClick={handleSubmit}
-                    disabled={!canSend}
-                    className={`w-9 h-9 rounded-full flex items-center justify-center transition-colors duration-200 focus-ring shrink-0 animate-in fade-in zoom-in-75 duration-150 ${
-                      canSend
-                        ? 'bg-primary text-primary-foreground shadow-[0_6px_18px_-6px_hsl(var(--primary)/0.7)] hover:brightness-110'
-                        : 'bg-muted/60 text-muted-foreground/40'
-                    }`}
-                    whileTap={canSend ? { scale: 0.9 } : undefined}
-                    title={t('ci.send')}
-                    aria-label={t('ci.send')}
-                  >
-                    <ArrowUp className="w-[18px] h-[18px]" strokeWidth={2.4} />
-                  </motion.button>
-                )}
-              </>
+            )}
+            {busy && onSteer && hasDraft && (
+              <button type="button" onClick={() => void sendImmediate()}
+                disabled={disabled || sendingNow || uploading || voiceState !== 'idle'}
+                className="text-[11px] px-2 py-2 text-primary hover:bg-primary/10 rounded-lg disabled:opacity-40 focus-ring"
+                title={t('ci.send_now.help')}>
+                {t('ci.send_now')}
+              </button>
+            )}
+            {(hasDraft || isDemo) && voiceState === 'idle' && (
+              <motion.button type="button" onClick={handleSubmit} disabled={!canSend}
+                className={`w-9 h-9 rounded-full flex items-center justify-center focus-ring shrink-0 ${canSend ? 'bg-primary text-primary-foreground hover:brightness-110' : 'bg-muted/60 text-muted-foreground/40'}`}
+                whileTap={canSend ? { scale: 0.9 } : undefined}
+                title={busy ? t('ci.queue.add') : t('ci.send')} aria-label={busy ? t('ci.queue.add') : t('ci.send')}>
+                {busy ? <ListPlus className="w-[18px] h-[18px]" /> : <ArrowUp className="w-[18px] h-[18px]" />}
+              </motion.button>
+            )}
+            {busy && (
+              <button type="button" onClick={() => { haptic('medium'); onStop?.(); }}
+                className="w-9 h-9 rounded-full text-foreground bg-muted flex items-center justify-center hover:bg-muted/80 focus-ring shrink-0"
+                title={t('ci.stop')} aria-label={t('ci.stop')}>
+                <Square className="w-3 h-3" fill="currentColor" />
+              </button>
             )}
           </div>
         </div>

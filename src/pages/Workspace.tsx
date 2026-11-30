@@ -1,3 +1,5 @@
+import { gasName, gas55Live, useGas55Live } from '@/lib/gas55Launch';
+import TrialOffer from '@/components/deiza/TrialOffer';
 import { useState, useEffect, useLayoutEffect, useRef, useCallback, useMemo, Fragment } from 'react';
 import { useNavigate, useSearchParams } from 'react-router-dom';
 import { motion, AnimatePresence, useMotionValue, useTransform, animate as motionAnimate } from 'framer-motion';
@@ -37,8 +39,10 @@ import ActionSheet from '@/components/deiza/ActionSheet';
 import ConfirmDialog from '@/components/deiza/ConfirmDialog';
 import SidebarContent from '@/components/deiza/SidebarContent';
 import AnnouncementModal, { announcementSeen, markAnnouncementSeen } from '@/components/deiza/AnnouncementModal';
+import Gas55Modal, { gas55Seen, markGas55Seen } from '@/components/deiza/Gas55Modal';
 import Liquid55Modal, { liquid55Seen, markLiquid55Seen } from '@/components/deiza/Liquid55Modal';
-import { liquidName, useLiquid55Live } from '@/lib/launch';
+import Solid55Modal, { solid55Seen, markSolid55Seen } from '@/components/deiza/Solid55Modal';
+import { liquidName, legacyLiquidName, useLiquid55Live, solidName, useSolid55Live } from '@/lib/launch';
 import CapuSprite from '@/components/deiza/CapuSprite';
 import { desktopBridge, isDesktopApp } from '@/lib/desktop';
 import { type ModelKey } from '@/components/deiza/ModelSelector';
@@ -46,6 +50,8 @@ import { useKeyboardAvoid } from '@/hooks/useKeyboardAvoid';
 import { useHaptics } from '@/hooks/useHaptics';
 import { syncMemoryFromServer, extractAndStoreMemory } from '@/lib/memory';
 import { countdownLabel } from '@/lib/usageReset';
+import { useMessageQueue, type QueuedTurn } from '@/hooks/useMessageQueue';
+import { launchIntent } from '@/lib/launchIntent';
 
 const API_URL = import.meta.env.VITE_API_URL ?? '';
 
@@ -70,10 +76,18 @@ interface Message {
   /** Loaded from the server (chat switch / refresh): shown at once, no entry animation */
   fromHistory?: boolean;
   /** image forge v1: an image is being generated for this answer (aspect fixed by the server) */
-  imagePending?: { aspect: string; started?: number };
+  imagePending?: { aspect: string; started?: number; kind?: 'image' | 'video' };
   /** work continuity v1: written while a Work job ran, read at its next step */
   steer?: boolean;
 }
+
+/** rewind v1: stored messages carry their row id; local placeholders use Date.now() */
+const isServerMessageId = (id: number | string) => typeof id === 'number' && id > 0 && id < 1e11;
+/** rewind v1: id of the last stored message before `idx` (0 = the thread restarts from scratch) */
+const keepIdBefore = (list: Message[], idx: number): number => {
+  for (let i = idx - 1; i >= 0; i--) if (isServerMessageId(list[i].id)) return list[i].id;
+  return 0;
+};
 
 const DEMO_MAX_MESSAGES = 5;
 
@@ -236,7 +250,13 @@ const Workspace = () => {
   const [effort, setEffortState] = useState<Effort>(() => {
     try { const v = localStorage.getItem('deiza:effort'); return (v === 'low' || v === 'high' || v === 'max') ? v : 'medium'; } catch { return 'medium'; }
   });
-  const setEffort = (e: Effort) => { setEffortState(e); try { localStorage.setItem('deiza:effort', e); } catch {} };
+  const gasEffort = () => {
+    try { const v = localStorage.getItem('deiza:effort:gas55'); return (v === 'medium' || v === 'high' || v === 'max') ? v : 'low'; } catch { return 'low'; }
+  };
+  const setEffort = (e: Effort) => {
+    setEffortState(e);
+    try { localStorage.setItem((model === 'gas' || model === 'fast') && gas55Live() ? 'deiza:effort:gas55' : 'deiza:effort', e); } catch {}
+  };
   const [workPanelOpen, setWorkPanelOpen] = useState(false);
   // browser fit v1: the computer panel can take the whole window
   const [workMax, setWorkMax] = useState(false);
@@ -249,6 +269,7 @@ const Workspace = () => {
     }
   };
   const [userPlan, setUserPlan] = useState<string>('free');
+  const [trialAvailable, setTrialAvailable] = useState(false);
   const [planUsage, setPlanUsage] = useState<{
     tokens_used: number;
     token_limit: number;
@@ -329,6 +350,8 @@ const Workspace = () => {
   const chatLpStart = useRef<{ x: number; y: number } | null>(null);
   /** Per-row long-press handlers (mobile sidebar). One timer is enough — only one touch at a time. */
   const chatLongPressHandlers = (chat: Chat) => ({
+    // right click (desktop and the Windows/macOS app) opens the same actions as a long press
+    onContextMenu: (e: React.MouseEvent) => { e.preventDefault(); haptic('light'); setSheetChat(chat); },
     onTouchStart: (e: React.TouchEvent) => {
       const t = e.touches[0];
       chatLpStart.current = { x: t.clientX, y: t.clientY };
@@ -402,28 +425,68 @@ const Workspace = () => {
     else navigate('/code');
   }, [userPlan, navigate, t]);
 
-  // One-time launch note for Solid 5. It goes first; the desktop note waits for a later visit.
+  // GAS gets one announcement now and a separate note at release. Other notes wait for another visit.
+  const gasLive55 = useGas55Live();
+  useEffect(() => {
+    if ((model === 'gas' || model === 'fast') && gasLive55) setEffortState(gasEffort());
+    else {
+      try { const v = localStorage.getItem('deiza:effort'); setEffortState((v === 'low' || v === 'high' || v === 'max') ? v : 'medium'); } catch { setEffortState('medium'); }
+    }
+  }, [model, gasLive55]);
+  const [gas55Open, setGas55Open] = useState(false);
+  const gas55ShownRef = useRef(false);
+  useEffect(() => {
+    if (!isAuthenticated || !user?.id || gas55Seen(user.id, gasLive55)) return;
+    gas55ShownRef.current = true;
+    setLiquid55Open(false);
+    setAnnounceOpen(false);
+    const id = setTimeout(() => setGas55Open(true), 900);
+    return () => clearTimeout(id);
+  }, [isAuthenticated, user?.id, gasLive55]);
+  const closeGas55 = useCallback(() => {
+    markGas55Seen(user?.id, gasLive55);
+    setGas55Open(false);
+  }, [user?.id, gasLive55]);
+
+  // Liquid gets priority over the desktop note when no GAS announcement is due.
   const live55 = useLiquid55Live();
   const [liquid55Open, setLiquid55Open] = useState(false);
   const liquid55ShownRef = useRef(false);
   useEffect(() => {
     if (!isAuthenticated || !user?.id) return;
+    if (gas55ShownRef.current || !gas55Seen(user.id, gasLive55)) return;
     if (liquid55Seen(user.id)) return;
     liquid55ShownRef.current = true;
     const id = setTimeout(() => setLiquid55Open(true), 900);
     return () => clearTimeout(id);
-  }, [isAuthenticated, user?.id, live55]);
+  }, [isAuthenticated, user?.id, live55, gasLive55]);
   const closeLiquid55 = useCallback(() => { markLiquid55Seen(user?.id); setLiquid55Open(false); }, [user?.id]);
+
+  // One-time launch note for Solid 5.5 (paid plans). It goes before the desktop note and after GAS.
+  const solid55Now = useSolid55Live();
+  const [solid55Open, setSolid55Open] = useState(false);
+  const solid55ShownRef = useRef(false);
+  useEffect(() => {
+    if (!isAuthenticated || !user?.id || !solid55Now) return;
+    if (gas55ShownRef.current || !gas55Seen(user.id, gasLive55)) return;
+    if (solid55Seen(user.id) || liquid55ShownRef.current) return;
+    solid55ShownRef.current = true;
+    const id = setTimeout(() => setSolid55Open(true), 900);
+    return () => clearTimeout(id);
+  }, [isAuthenticated, user?.id, solid55Now, gasLive55]);
+  const closeSolid55 = useCallback(() => { markSolid55Seen(user?.id); setSolid55Open(false); }, [user?.id]);
 
   // One-time launch note (Deiza for desktop) for accounts opening the workspace after the release
   const [announceOpen, setAnnounceOpen] = useState(false);
   useEffect(() => {
     if (!isAuthenticated || !user?.id) return;
+    if (gas55ShownRef.current || !gas55Seen(user.id, gasLive55)) return;
     if (liquid55ShownRef.current || !liquid55Seen(user.id)) return;
+    if (solid55ShownRef.current || !solid55Seen(user.id)) return;
     if (announcementSeen(user.id)) return;
     const id = setTimeout(() => setAnnounceOpen(true), 900);
     return () => clearTimeout(id);
-  }, [isAuthenticated, user?.id, live55]);
+  }, [isAuthenticated, user?.id, live55, gasLive55, solid55Now]);
   const closeAnnouncement = useCallback(() => { markAnnouncementSeen(user?.id); setAnnounceOpen(false); }, [user?.id]);
 
   // Floating announcement toast for Deiza Code
@@ -623,6 +686,7 @@ const Workspace = () => {
       if (res.ok) {
         const data = await res.json();
         setUserPlan(data.plan || 'free');
+        setTrialAvailable(!!data.trial_available);
         const usage = data.usage;
         if (usage && typeof usage.reset_in_seconds === 'number' && usage.reset_in_seconds > 0 && usage.tokens_used > 0) {
           resetDeadlineRef.current = performance.now() + usage.reset_in_seconds * 1000;
@@ -635,6 +699,11 @@ const Workspace = () => {
   }, [isAuthenticated]);
 
   useEffect(() => { loadPlanData(); }, [loadPlanData]);
+  useEffect(() => {
+    const on = () => loadPlanData();
+    window.addEventListener('deiza:plan-changed', on);
+    return () => window.removeEventListener('deiza:plan-changed', on);
+  }, [loadPlanData]);
 
   // Live usage countdown + periodic refresh so %/time never look stuck.
   const [usageTick, setUsageTick] = useState(Date.now());
@@ -662,16 +731,16 @@ const Workspace = () => {
     if (!isAuthenticated) return;
     try {
       const response = await api.getChatHistory();
-      setChats(response.chats);
+      setChats(Array.isArray(response?.chats) ? response.chats : []);
     } catch { /* silent */ }
   }, [isAuthenticated]);
 
   useEffect(() => { loadChats(); }, [loadChats]);
 
-  // Reload the messages of the currently-open chat from the server
-  const refreshCurrentMessages = useCallback(async () => {
+  // Reload the messages of the currently-open chat from the server (null if it could not)
+  const refreshCurrentMessages = useCallback(async (): Promise<Message[] | null> => {
     const cid = currentChatIdRef.current;
-    if (!cid) return;
+    if (!cid) return null;
     try {
       const response = await api.getChatMessages(cid);
       const mapped = response.messages.map((msg: any) => {
@@ -693,10 +762,12 @@ const Workspace = () => {
         const last = mapped[mapped.length - 1];
         if (last && last.role === 'assistant' && last.artifact?.type === 'image') last.fromHistory = false;
       }
+      if (currentChatIdRef.current !== cid) return null;
       scrollIntentRef.current = 'load';
       setMessages(mapped);
       setCurrentChatId(cid);
       setWorkMode((response as any).chat?.mode === 'work');
+      return mapped;
     } catch (e: any) {
       const errMsg = String(e?.message || '');
       if (errMsg.includes('not found') || errMsg.includes('404')) {
@@ -704,28 +775,79 @@ const Workspace = () => {
         currentChatIdRef.current = null;
         setCurrentChatId(undefined);
       }
+      return null;
     }
   }, []);
+
+  // live watch v2
+  // A live answer may only leave the screen when the server itself says it stopped. A failed
+  // request is "don't know", never "finished": treating it as finished reloaded the thread
+  // before the answer was saved and the running Work job vanished until a manual refresh.
+  const peekGeneration = useCallback(async (cid: number): Promise<{ ok: boolean; detail: any }> => {
+    try {
+      const res = await fetch(`${API_URL}/api/chats/${cid}/gen`, { credentials: 'include', headers: authHeaders() });
+      if (!res.ok) return { ok: res.status === 404, detail: null };
+      const d = await res.json();
+      return { ok: true, detail: d && d.status !== 'none' && !d.error ? d : null };
+    } catch {
+      return { ok: false, detail: null };
+    }
+  }, []);
+
+  // The server finished: load the saved answer FIRST, then drop the live view, so there is no
+  // blank gap. If the answer is not in the thread yet (save still landing), keep watching.
+  const settleTriesRef = useRef(0);
+  const settleRemote = useCallback(async (cid: number) => {
+    if (remoteGenDetailRef.current?.image) revealImageRef.current = true;
+    const mapped = await refreshCurrentMessages();
+    if (currentChatIdRef.current !== cid) return;
+    const saved = !!mapped && mapped.length > 0 && mapped[mapped.length - 1].role === 'assistant';
+    if (!saved && remoteGenDetailRef.current && ++settleTriesRef.current < 5) return;
+    settleTriesRef.current = 0;
+    revealImageRef.current = false;
+    remoteGenDetailRef.current = null;
+    setRemoteGenDetail(null);
+    showedRemoteRef.current = false;
+    markProcessing(cid, false);
+    void loadChats();
+  }, [refreshCurrentMessages, loadChats, markProcessing]);
 
   // stream-recovery v1
   // The SSE connection dropped (proxy, sleep, flaky network) but the server keeps generating
   // and persists the answer: hand the chat to the background poller (live progress) or, if it
   // already finished, reload the thread. The user never has to refresh to see the result.
-  const recoverFromServer = useCallback(async (cid: number) => {
-    let detail: any = null;
-    try { detail = await api.getGeneration(cid); } catch { detail = null; }
-    if (detail && detail.status === 'generating') {
-      remoteGenDetailRef.current = detail;
-      setRemoteGenDetail(detail);
+  const recoverFromServer = useCallback(async (cid: number, placeholderId?: number) => {
+    let peek = await peekGeneration(cid);
+    for (let i = 0; !peek.ok && i < 3; i++) {
+      await new Promise(r => setTimeout(r, 1500 * (i + 1)));
+      if (currentChatIdRef.current !== cid) return;
+      peek = await peekGeneration(cid);
+    }
+    if (currentChatIdRef.current !== cid) return;
+    // The live view under the thread takes over from the local placeholder (else the trail shows twice).
+    const dropPlaceholder = () => {
+      if (placeholderId != null) setMessages(prev => prev.filter(m => !(m.id === placeholderId && !m.content && !m.artifact)));
+    };
+    if (peek.detail && peek.detail.status === 'generating') {
+      dropPlaceholder();
+      remoteGenDetailRef.current = peek.detail;
+      setRemoteGenDetail(peek.detail);
+      showedRemoteRef.current = true;
+      markProcessing(cid, true);
+      return;
+    }
+    if (!peek.ok) {
+      // Still offline: keep a loader up and let the poller find out what happened.
+      dropPlaceholder();
+      const pending = { status: 'generating', content: '', thinking: '', ts: 0 } as any;
+      remoteGenDetailRef.current = pending;
+      setRemoteGenDetail(pending);
       showedRemoteRef.current = true;
       return;
     }
-    remoteGenDetailRef.current = null;
-    setRemoteGenDetail(null);
-    showedRemoteRef.current = false;
-    await refreshCurrentMessages();
-    await loadChats();
-  }, [refreshCurrentMessages, loadChats]);
+    remoteGenDetailRef.current = remoteGenDetailRef.current || ({ status: 'done', content: '', thinking: '', ts: 0 } as any);
+    await settleRemote(cid);
+  }, [peekGeneration, settleRemote, markProcessing]);
 
   // Poll server-side background generations: if a chat is generating on the
   // server (chat closed on this device, laptop asleep, or another device), show
@@ -753,9 +875,12 @@ const Workspace = () => {
           }
         }
         const gen = cid ? gens[String(cid)] : undefined;
-        if (cid && gen && (!isStreamingRef.current || streamChatIdRef.current !== cid)) {
-          const detail = await api.getGeneration(cid);
-          if (!alive) return;
+        // live watch v2: the list only says where to look. Whether the chat on screen is still
+        // running is asked to that chat directly, and only a real answer may end the live view.
+        const watching = !!remoteGenDetailRef.current;
+        if (cid && (gen || watching) && (!isStreamingRef.current || streamChatIdRef.current !== cid)) {
+          const { ok, detail } = await peekGeneration(cid);
+          if (!alive || currentChatIdRef.current !== cid || !ok) return;
           if (detail && detail.status === 'generating') {
             // Never take over a generation this device just completed (persist race)
             if (Date.now() - lastLocalDoneRef.current > 8000) {
@@ -764,29 +889,9 @@ const Workspace = () => {
               showedRemoteRef.current = true;
               markProcessing(cid, true);
             }
-          } else {
-            // Finished / cancelled — the final message is in the DB now. Reload thread
-            if (remoteGenDetailRef.current?.image) revealImageRef.current = true;
-            remoteGenDetailRef.current = null;
-            setRemoteGenDetail(null);
-            if (showedRemoteRef.current && currentChatIdRef.current) {
-              showedRemoteRef.current = false;
-              void refreshCurrentMessages();
-              void loadChats();
-              if (currentChatIdRef.current) markProcessing(currentChatIdRef.current, false);
-            }
-          }
-        } else if (remoteGenDetailRef.current && !gen) {
-          // The server finished it. (A generation still running while this device also streams
-          // another answer is NOT finished: clearing it here hid images that were on their way.)
-          if (remoteGenDetailRef.current.image) revealImageRef.current = true;
-          remoteGenDetailRef.current = null;
-          setRemoteGenDetail(null);
-          if (showedRemoteRef.current && currentChatIdRef.current) {
-            showedRemoteRef.current = false;
-            void refreshCurrentMessages();
-            void loadChats();
-            if (currentChatIdRef.current) markProcessing(currentChatIdRef.current, false);
+          } else if (watching || showedRemoteRef.current) {
+            // Finished / cancelled: the final message is (or is about to be) in the DB.
+            await settleRemote(cid);
           }
         }
       } catch { /* silent */ }
@@ -807,7 +912,7 @@ const Workspace = () => {
     document.addEventListener('visibilitychange', onVisible);
     void loop();
     return () => { alive = false; if (timer) clearTimeout(timer); document.removeEventListener('visibilitychange', onVisible); };
-  }, [isAuthenticated, isDemoMode, refreshCurrentMessages, loadChats]);
+  }, [isAuthenticated, isDemoMode, refreshCurrentMessages, loadChats, peekGeneration, settleRemote, markProcessing]);
 
   // Immediate check for background generation on mount/refresh
   useEffect(() => {
@@ -995,12 +1100,15 @@ const artifactMarker = latestRaw.indexOf('```artifact');
           ));
         }
       }
-    }, model === 'gas' || model === 'fast' ? 450 : 50);
+    }, model === 'gas' || model === 'fast' ? 80 : 50);
   }, [model]);
 
   const demoMessageCount = isDemoMode ? messages.filter(m => m.role === 'user').length : 0;
 
   /** Answer picked from an inline question card: goes out as a normal user message */
+  const messageQueue = useMessageQueue(user?.id);
+  const dispatchingQueueRef = useRef(false);
+  const queueWaitUntilRef = useRef(0);
   const handleSendRef = useRef<((content: string, files?: any[], options?: WorkSendOptions) => boolean | void) | null>(null);
   const handleChatSelectRef = useRef<(chatId: number) => Promise<void>>();
   const [pendingBrowserSend, setPendingBrowserSend] = useState<{ chatId: number; text: string; options: WorkSendOptions } | null>(null);
@@ -1008,15 +1116,41 @@ const artifactMarker = latestRaw.indexOf('```artifact');
     haptic('light');
     handleSendRef.current?.(text);
   }, [haptic]);
+  // rewind v1: edit a sent message / regenerate the last answer (stable callbacks keep ChatMessage memoized)
+  const rewindMessagesRef = useRef<Message[]>([]);
+  rewindMessagesRef.current = messages;
+  const handleEditMessage = useCallback((messageId: string | number, text: string) => {
+    const list = rewindMessagesRef.current;
+    const idx = list.findIndex(m => m.id === messageId);
+    if (idx < 0 || !text.trim()) return;
+    const files = (list[idx].attachedFiles || []).filter(f => f.raw_bytes);
+    handleSendRef.current?.(text, files, { rewind: { edit_after: keepIdBefore(list, idx) }, truncateAt: idx });
+  }, []);
+  const handleRegenerate = useCallback((messageId: string | number) => {
+    const list = rewindMessagesRef.current;
+    const idx = list.findIndex(m => m.id === messageId);
+    const prevUser = [...list.slice(0, Math.max(0, idx))].reverse().find(m => m.role === 'user');
+    if (idx < 0 || !prevUser || typeof messageId !== 'number' || !isServerMessageId(messageId)) return;
+    handleSendRef.current?.(prevUser.content, [], { rewind: { regenerate_of: messageId }, truncateAt: idx });
+  }, []);
 
+  const launchCodeFromChat = (text: string) => {
+    const bridge = desktopBridge();
+    if (bridge?.openCodeTask) void bridge.openCodeTask(text).then(result => { if (!result?.ok) setRestoredInput(text); }).catch(() => setRestoredInput(text));
+    else openCode();
+  };
   const handleSend = (content: string, files: any[] = [], options?: WorkSendOptions) => {
     const trimmed = content.trim();
     if (!trimmed && (!files || files.length === 0)) return false;
     const finalContent = trimmed || (files.some((f: any) => f.is_image || (f.mime_type || '').startsWith('image/')) ? 'Describe o analiza esta imagen' : 'Analiza los archivos adjuntos');
-    if (isStreamingRef.current) return false; // Prevent double-send while streaming
+    if (!files.length && !options?.rewind && launchIntent(trimmed) === 'code') { launchCodeFromChat(trimmed); return true; }
+    if (isStreamingRef.current || remoteGenDetailRef.current?.status === 'generating') return false;
     const turnModel = options?.model || model;
     if (options?.model) setModel(options.model);
-    if (options?.effort) setEffort(options.effort);
+    if (options?.effort) {
+      setEffortState(options.effort);
+      try { localStorage.setItem((turnModel === 'gas' || turnModel === 'fast') && gas55Live() ? 'deiza:effort:gas55' : 'deiza:effort', options.effort); } catch {}
+    }
     isStreamingRef.current = true; // Lock immediately — before any async work
     setStreamingThinkingSteps([]);
     remoteGenDetailRef.current = null;
@@ -1061,7 +1195,13 @@ const artifactMarker = latestRaw.indexOf('```artifact');
     scrollIntentRef.current = 'send';
     userScrolledUpRef.current = false;
     isNearBottomRef.current = true;
-    setMessages(prev => [...prev, userMessage]);
+    // rewind v1: an edit or regenerate cuts the local thread where the server will cut it
+    const cutAt = options?.truncateAt;
+    const keepsUser = options?.rewind?.regenerate_of !== undefined;
+    setMessages(prev => {
+      const base = cutAt !== undefined ? prev.slice(0, cutAt) : prev;
+      return keepsUser ? base : [...base, userMessage];
+    });
     setIsLoading(true);
 
     if (isDemoMode) {
@@ -1132,7 +1272,7 @@ const artifactMarker = latestRaw.indexOf('```artifact');
           setIsLoading(false);
           streamingMsgIdRef.current = null;
         },
-        undefined,
+        files,
         (images) => {
           setMessages(prev => prev.map(m =>
             m.id === streamingId ? { ...m, images } : m
@@ -1160,6 +1300,7 @@ const artifactMarker = latestRaw.indexOf('```artifact');
       );
       isStreamingRef.current = false;
       setMessages(prev => prev.filter(m => m.id !== userMessage.id));
+      if (cutAt !== undefined) void refreshCurrentMessages();  // nothing was rewound on the server
       setIsLoading(false);
       return;
     }
@@ -1254,14 +1395,14 @@ const artifactMarker = latestRaw.indexOf('```artifact');
             clearTimeout(streamingThrottleRef.current);
             streamingThrottleRef.current = null;
           }
-          setMessages(prev => prev.filter(m => m.id !== streamingId));
           isStreamingRef.current = false;
           setIsLoading(false);
           streamingMsgIdRef.current = null;
           lastLocalDoneRef.current = 0; // let the poller attach right away
-          void recoverFromServer(errChatId);
+          void recoverFromServer(errChatId, streamingId);
           return;
         }
+        messageQueue.setPaused(true);
         nativeHaptic('error');
         // Clear processing spinner on error for the chat we were targeting
         if (errChatId) markProcessing(errChatId, false);
@@ -1282,8 +1423,8 @@ const artifactMarker = latestRaw.indexOf('```artifact');
         const tierLabel = model === 'ultra' || model === 'solid' ? 'Ultra' : (model === 'pro' || model === 'liquid' ? 'Pro' : 'Fast');
         let errMsg: string | null = null;
         if (errKey === 'model_sublimit') {
-          const subName = modelRaw === 'ultra' || modelRaw === 'solid' ? 'Solid 5' : modelRaw === 'liquid51' ? 'Liquid 5.1' : modelRaw === 'pro' || modelRaw === 'liquid' ? liquidName()
-            : modelRaw === 'design' || modelRaw === 'image' ? 'DZ Image' : modelRaw === 'code' ? 'Deiza Code' : 'Gas 4.5';
+          const subName = modelRaw === 'solid5' ? 'Solid 5' : modelRaw === 'ultra' || modelRaw === 'solid' ? solidName() : modelRaw === 'liquid51' ? legacyLiquidName() : modelRaw === 'pro' || modelRaw === 'liquid' ? liquidName()
+            : modelRaw === 'design' || modelRaw === 'image' ? 'DZ Image' : modelRaw === 'code' ? 'Deiza Code' : model === 'gas45' ? 'Gas 4.5' : gasName();
           errMsg = t('ws.err.sublimit', { model: subName, plan: userPlan, time: fmtLeft(secsLeft) });
         } else if (errKey === 'usage_limit' || err?.includes('429')) {
           errMsg = t('ws.err.usage', { plan: userPlan, time: fmtLeft(secsLeft) });
@@ -1292,14 +1433,14 @@ const artifactMarker = latestRaw.indexOf('```artifact');
           }
         }
         if (errMsg) {
-          setMessages(prev => [...prev.filter(m => m.id !== streamingId && m.id !== userMessage.id), {
+          setMessages(prev => [...prev.filter(m => m.id !== streamingId), {
             id: Date.now(),
             role: 'assistant',
             content: errMsg,
           }]);
           loadPlanData();
         } else if (err?.includes('plan_required') || err?.includes('403')) {
-          setMessages(prev => [...prev.filter(m => m.id !== streamingId && m.id !== userMessage.id), {
+          setMessages(prev => [...prev.filter(m => m.id !== streamingId), {
             id: Date.now(),
             role: 'assistant',
             content: t('ws.err.plan', { model: `DZ-${tierLabel}`, plan: userPlan }),
@@ -1351,6 +1492,7 @@ const artifactMarker = latestRaw.indexOf('```artifact');
       (newId) => {
         // A brand-new chat: bind it to the URL right away so an F5 mid-answer restores this
         // thread (and the background-generation poller can attach) instead of an empty screen.
+        messageQueue.bind(newId);
         currentChatIdRef.current = newId;
         streamChatIdRef.current = newId;
         setCurrentChatId(newId);
@@ -1393,6 +1535,7 @@ const artifactMarker = latestRaw.indexOf('```artifact');
           m.id === streamingId ? { ...m, imagePending: { aspect: pending.aspect, started: pending.started } } : m
         ));
       },
+      options?.rewind,
     );
     // Refresh usage after message
     setTimeout(() => loadPlanData(), 3000);
@@ -1542,6 +1685,7 @@ const artifactMarker = latestRaw.indexOf('```artifact');
   }, [currentChatId, isLoading, remoteGenDetail, model, effort]);
 
   const handleStop = useCallback(() => {
+    messageQueue.setPaused(true);
     // Also abort a server-side generation for this chat (covers the case where
     // we're watching a background task started elsewhere / on this device)
     if (currentChatIdRef.current) {
@@ -1588,6 +1732,71 @@ const artifactMarker = latestRaw.indexOf('```artifact');
     if (currentChatIdRef.current) { markProcessing(currentChatIdRef.current, false); setTimeout(() => { void loadChats(); }, 1500); }
   }, [loadChats, markProcessing]);
   handleStopRef.current = handleStop;
+
+  const enqueueMessage = (text: string, files: any[] = []) => {
+    if (!files.length && launchIntent(text) === 'code') { launchCodeFromChat(text); return true; }
+    const accepted = messageQueue.add({ chatId: currentChatIdRef.current, text, files, model, effort, mode: modePref });
+    if (!accepted) toast.error(t('queue.limit'));
+    return accepted;
+  };
+  const sendQueuedNow = async (item: QueuedTurn) => {
+    if (dispatchingQueueRef.current || item.chatId !== (currentChatIdRef.current || null)) return false;
+    dispatchingQueueRef.current = true;
+    messageQueue.setPaused(true);
+    try {
+      const detail = await api.getGeneration(item.chatId || 0);
+      const activeWork = detail?.status === 'generating' && detail.mode === 'work';
+      if (activeWork && !item.files.length) {
+        const sent = await handleSteer(item.text);
+        if (sent) messageQueue.remove(item.id);
+        return sent;
+      }
+      if (isStreamingRef.current || isLoading || detail?.status === 'generating') {
+        handleStop();
+        queueWaitUntilRef.current = Date.now() + 1500;
+      }
+      messageQueue.first(item.id);
+      messageQueue.setPaused(false);
+      return true;
+    } catch {
+      toast.error(t('queue.failed'));
+      return false;
+    } finally { dispatchingQueueRef.current = false; }
+  };
+  const immediateMessage = async (text: string, files: any[] = []) => {
+    if (!files.length && launchIntent(text) === 'code') { launchCodeFromChat(text); return true; }
+    const accepted = enqueueMessage(text, files);
+    if (!accepted) return false;
+    const item = messageQueue.itemsRef.current[messageQueue.itemsRef.current.length - 1];
+    return item ? sendQueuedNow(item) : false;
+  };
+  // Dispatch only while this chat is visible. A restored queue starts paused, and errors/Stop pause it.
+  useEffect(() => {
+    if (messageQueue.paused || isLoading || remoteGenDetail || restoringChat || !isAuthenticated || isDemoMode) return;
+    const cid = currentChatId ?? null;
+    const item = messageQueue.items.find(v => v.chatId === cid);
+    if (!item || dispatchingQueueRef.current) return;
+    let alive = true;
+    const timer = setTimeout(async () => {
+      if (!alive || isStreamingRef.current || currentChatIdRef.current !== cid || dispatchingQueueRef.current) return;
+      dispatchingQueueRef.current = true;
+      try {
+        // A failed status request must never be mistaken for an idle server.
+        if (cid) {
+          const response = await fetch(`${API_URL}/api/chats/${cid}/gen`, { credentials: 'include', headers: authHeaders() });
+          if (!response.ok) throw new Error('status_unavailable');
+          const detail = await response.json();
+          if (detail.status === 'generating') { remoteGenDetailRef.current = detail; setRemoteGenDetail(detail); return; }
+        }
+        if (!alive || currentChatIdRef.current !== cid) return;
+        if (handleSendRef.current?.(item.text, item.files, { model: item.model, effort: item.effort, mode: item.mode }) === true) {
+          messageQueue.remove(item.id);
+        } else messageQueue.setPaused(true);
+      } catch { messageQueue.setPaused(true); toast.error(t('queue.failed')); }
+      finally { dispatchingQueueRef.current = false; }
+    }, Math.max(350, queueWaitUntilRef.current - Date.now()));
+    return () => { alive = false; clearTimeout(timer); };
+  }, [messageQueue.items, messageQueue.paused, isLoading, remoteGenDetail, restoringChat, currentChatId, isAuthenticated, isDemoMode]);
 
   // Read-only conversation sharing (frozen snapshots)
   const handleShareChat = async () => {
@@ -1699,7 +1908,7 @@ const artifactMarker = latestRaw.indexOf('```artifact');
     if (!isAuthenticated) return;
     try {
       const res = await api.getProjects();
-      setProjects(res.projects);
+      setProjects(Array.isArray(res?.projects) ? res.projects : []);
     } catch { /* silent */ }
   }, [isAuthenticated]);
 
@@ -1751,6 +1960,12 @@ const artifactMarker = latestRaw.indexOf('```artifact');
     if (chatId === currentChatId && messages.length > 0) { if (isMobile) setSidebarOpen(false); return; }
     haptic('selection');
     detachLocalStream(chatId);
+    // The live view belonged to the chat we leave; the new one is checked below.
+    if (chatId !== currentChatIdRef.current) {
+      remoteGenDetailRef.current = null;
+      setRemoteGenDetail(null);
+      showedRemoteRef.current = false;
+    }
     if (isMobile) setSidebarOpen(false);
     setRestoredInput('');
     // Persist chat in URL and localStorage so F5 / refresh stays on this chat
@@ -1765,7 +1980,7 @@ const artifactMarker = latestRaw.indexOf('```artifact');
       setCurrentChatId(chatId);
       // Restore the model that was last used in this chat
       const savedModel = localStorage.getItem(`deiza_model_${chatId}`) as ModelKey | null;
-      if (savedModel && ['gas', 'liquid', 'solid', 'liquid51'].includes(savedModel)) {
+      if (savedModel && ['gas', 'gas45', 'liquid', 'solid', 'liquid51', 'solid5'].includes(savedModel)) {
         setModelState(savedModel);
       }
       setActiveProjectId(chats.find(c => c.id === chatId)?.project_id ?? null);
@@ -1988,6 +2203,7 @@ const artifactMarker = latestRaw.indexOf('```artifact');
 
             {messages.map((msg, msgIdx) => {
               const isStreamingMsg = isLoading && msg.id === streamingMsgIdRef.current;
+              const canRewind = !isLoading && !isDemoMode && !!currentChatId && !remoteGenDetail;
               if (msg.error) {
                 return (
                   <motion.div
@@ -2002,14 +2218,22 @@ const artifactMarker = latestRaw.indexOf('```artifact');
                       {msg.retryOf && (
                         <button
                           onClick={() => {
+                            if (msg.work) {
+                              setMessages(prev => prev.map(m => m.id === msg.id ? { ...m, error: false, retryOf: undefined } : m));
+                              const promptText = (language === 'es' || !language || String(language).startsWith('es'))
+                                ? 'Continúa con el trabajo desde el punto guardado.'
+                                : 'Continue the work from the saved checkpoint.';
+                              setTimeout(() => handleSend(promptText), 0);
+                              return;
+                            }
                             const again = msg.retryOf!;
-                            setMessages(prev => {
-                              const idx = prev.findIndex(m => m.id === msg.id);
-                              const before = prev.slice(0, idx);
-                              const lastUser = [...before].reverse().find(m => m.role === 'user' && m.content === again);
-                              return before.filter(m => m !== lastUser);
-                            });
-                            setTimeout(() => handleSend(again, msg.retryFiles || []), 0);
+                            // rewind v1: the failed turn may already be stored; replace it instead of repeating it
+                            const idx = messages.findIndex(m => m.id === msg.id);
+                            let userIdx = idx - 1;
+                            while (userIdx >= 0 && !(messages[userIdx].role === 'user' && messages[userIdx].content === again)) userIdx--;
+                            const cut = userIdx >= 0 ? userIdx : idx;
+                            setTimeout(() => handleSend(again, msg.retryFiles || [],
+                              currentChatId ? { rewind: { edit_after: keepIdBefore(messages, cut) }, truncateAt: cut } : { truncateAt: cut }), 0);
                           }}
                           className="mt-2 inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full bg-card border border-border/40 hover:border-primary/40 font-body text-[12.5px] text-foreground/85 transition-colors focus-ring"
                         >
@@ -2064,6 +2288,9 @@ const artifactMarker = latestRaw.indexOf('```artifact');
                   canListen={!isDemoMode}
                   canReply={msgIdx === messages.length - 1 && !isLoading}
                   onQuickReply={handleQuickReply}
+                  onEdit={canRewind && msg.role === 'user' && !msg.steer ? handleEditMessage : undefined}
+                  onRegenerate={canRewind && msg.role === 'assistant' && msgIdx === messages.length - 1 && isServerMessageId(msg.id)
+                    && !msg.work && messages.some(m => m.role === 'user') ? handleRegenerate : undefined}
                   stopped={msg.stopped}
                   animateIn={!msg.fromHistory}
                   imagePending={isStreamingMsg && msg.imagePending
@@ -2187,6 +2414,27 @@ const artifactMarker = latestRaw.indexOf('```artifact');
               </div>
             )}
           </AnimatePresence>
+          {messageQueue.items.some(v => v.chatId === (currentChatId ?? null)) && (
+            <div className="w-full max-w-3xl mx-auto mb-2 px-3 py-2 rounded-xl border border-border/40 bg-card/60" aria-label={t('queue.title')}>
+              <div className="flex justify-between items-center gap-2 text-xs text-muted-foreground mb-1">
+                <span>{t('queue.title')} · {messageQueue.items.filter(v => v.chatId === (currentChatId ?? null)).length}</span>
+                <button type="button" className="text-primary p-1 focus-ring rounded" onClick={() => messageQueue.setPaused(!messageQueue.paused)}>
+                  {t(messageQueue.paused ? 'queue.resume' : 'queue.pause')}
+                </button>
+              </div>
+              <div className="max-h-36 overflow-y-auto">
+                {messageQueue.items.filter(v => v.chatId === (currentChatId ?? null)).map(item => (
+                  <div key={item.id} className="flex items-center gap-2 py-1.5 text-xs border-t border-border/20">
+                    <span className="flex-1 min-w-0 line-clamp-2">{item.text || item.files.map(f => f.name).join(', ')}{item.text && item.files.length ? ` · ${item.files.length} ${t('ci.attach')}` : ''}</span>
+                    <button type="button" className="text-primary shrink-0 p-1 rounded focus-ring" onClick={() => void sendQueuedNow(item)}>{t('ci.send_now')}</button>
+                    {!item.files.length && <button type="button" title={t('queue.edit')} aria-label={t('queue.edit')} className="p-1 rounded focus-ring" onClick={() => { setRestoredInput(item.text); messageQueue.remove(item.id); }}><Pencil className="w-3.5 h-3.5" /></button>}
+                    <button type="button" title={t('queue.remove')} aria-label={t('queue.remove')} className="p-1 rounded focus-ring" onClick={() => messageQueue.remove(item.id)}><X className="w-3.5 h-3.5" /></button>
+                  </div>
+                ))}
+              </div>
+              <p className="text-[10px] text-muted-foreground/70 pt-1">{t(!messageQueue.stored ? 'queue.unsaved' : messageQueue.paused ? 'queue.restored' : 'queue.scope')}</p>
+            </div>
+          )}
           <ChatInput
             onSend={handleSend}
             onStop={handleStop}
@@ -2195,7 +2443,14 @@ const artifactMarker = latestRaw.indexOf('```artifact');
             disabled={showNameDialog}
             busy={composerBusy}
             chatId={currentChatId}
-            onSteer={workMode && composerBusy && currentChatId && !isDemoMode ? (text: string) => { void handleSteer(text); } : undefined}
+            onQueue={!isDemoMode ? enqueueMessage : undefined}
+            onSteer={composerBusy && !isDemoMode ? immediateMessage : undefined}
+            onOpenCode={!isDemoMode ? openCode : undefined}
+            onOpenBrowser={!isDemoMode ? () => {
+              const text = language === 'es' ? 'Abre el navegador' : 'Open the browser';
+              if (composerBusy) void immediateMessage(text);
+              else handleSend(text, [], { mode: 'work' });
+            } : undefined}
             restoredValue={restoredInput}
             isDemo={isDemoMode}
             userPlan={userPlan}
@@ -2249,8 +2504,16 @@ const artifactMarker = latestRaw.indexOf('```artifact');
     <div className="h-[100dvh] w-full flex bg-background relative overflow-hidden">
       <AmbientRose />
       <NameSetupDialog open={showNameDialog} onClose={handleNameDialogClose} />
+      <TrialOffer userId={user?.id} plan={userPlan} trialAvailable={trialAvailable} suppressed={showNameDialog || gas55Open || announceOpen} />
+      <Gas55Modal
+        open={gas55Open && !showNameDialog}
+        live={gasLive55}
+        onClose={closeGas55}
+        onTry={() => { closeGas55(); setModel('gas'); }}
+        onReadMore={() => { closeGas55(); navigate('/noticias?post=gas55'); }}
+      />
       <Liquid55Modal
-        open={liquid55Open && !showNameDialog}
+        open={liquid55Open && !gas55Open && !showNameDialog}
         onClose={closeLiquid55}
         onTry={() => {
           closeLiquid55();
@@ -2258,8 +2521,18 @@ const artifactMarker = latestRaw.indexOf('```artifact');
         }}
         onReadMore={() => { closeLiquid55(); navigate('/noticias?post=liquid55'); }}
       />
+      <Solid55Modal
+        open={solid55Open && !gas55Open && !liquid55Open && !showNameDialog}
+        paid={!['free', 'prueba'].includes(userPlan)}
+        onClose={closeSolid55}
+        onTry={() => {
+          closeSolid55();
+          if (!['free', 'prueba'].includes(userPlan)) setModel('solid'); else navigate('/plans');
+        }}
+        onReadMore={() => { closeSolid55(); navigate('/noticias?post=solid55'); }}
+      />
       <AnnouncementModal
-        open={announceOpen && !liquid55Open && !showNameDialog}
+        open={announceOpen && !gas55Open && !liquid55Open && !solid55Open && !showNameDialog}
         onClose={closeAnnouncement}
         onTry={() => { closeAnnouncement(); navigate('/desktop'); }}
         onReadMore={() => { closeAnnouncement(); navigate('/noticias?post=deiza-escritorio'); }}
@@ -2267,7 +2540,7 @@ const artifactMarker = latestRaw.indexOf('```artifact');
 
       {/* Floating Announcement Toast for Deiza Code */}
       <AnimatePresence>
-        {codeBannerOpen && !announceOpen && !liquid55Open && !showNameDialog && !inDesktopApp && (
+        {codeBannerOpen && !gas55ShownRef.current && !gas55Open && !announceOpen && !liquid55Open && !solid55Open && !showNameDialog && !inDesktopApp && (
           <motion.div
             initial={{ opacity: 0, y: 20, scale: 0.95 }}
             animate={{ opacity: 1, y: 0, scale: 1 }}
@@ -2507,7 +2780,7 @@ const artifactMarker = latestRaw.indexOf('```artifact');
                   })()}
                 </div>
                 <div className="flex items-center gap-0.5 sm:gap-1 shrink-0">
-                  {isAuthenticated && userPlan !== 'signet' && !native && !sidePanel && (
+                  {isAuthenticated && !['signet', 'ultra', 'team', 'company'].includes(userPlan) && !native && !sidePanel && (
                     <motion.button
                       onClick={() => navigate('/plans')}
                       className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-full bg-muted/50 hover:bg-muted transition-colors focus-ring"

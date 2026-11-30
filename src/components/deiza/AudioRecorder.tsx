@@ -5,6 +5,7 @@ import { toast } from 'sonner';
 import { useLanguage } from '@/contexts/LanguageContext';
 import { useHaptics } from '@/hooks/useHaptics';
 import { authHeaders } from '@/services/api';
+import { chime } from '@/lib/chime';
 import { BASE_AUDIO, readInput, readInputName, writeInput, rememberInputName, cleanMicName, listInputs } from '@/lib/micInput';
 import {
   DropdownMenu, DropdownMenuTrigger, DropdownMenuContent, DropdownMenuLabel,
@@ -34,6 +35,8 @@ interface AudioRecorderProps {
   showIdle?: boolean;
   /** Visual size of the round buttons */
   size?: 'sm' | 'md';
+  /** Live text while the user speaks (browser recognition when available, else the transcribed pieces) */
+  onLiveText?: (text: string) => void;
 }
 
 const MAX_SECONDS = 600;
@@ -51,6 +54,9 @@ const PAUSE_MS = 380;
 const SOFT_PAUSE_MS = 160;
 const QUIET_RMS = 0.012;       // raw RMS below this counts as silence
 const SPEECH_PEAK_RMS = 0.02;  // a segment that never goes above this is not sent
+// live dictation v1: with live text the pieces are short so the words appear while speaking
+const LIVE_SEG = { min: 1_800, soft: 2_800, max: 5_000, pause: 220, softPause: 120 };
+const PREVIEW_EVERY_MS = 1_300;   // live dictation v2: interim transcription of the piece being spoken
 
 interface Segment {
   mr: MediaRecorder;
@@ -82,12 +88,60 @@ function extFor(mime: string): string {
  * Renders only the control buttons; the waveform/timer row lives in ChatInput.
  */
 const AudioRecorder = forwardRef<AudioRecorderHandle, AudioRecorderProps>(function AudioRecorder(
-  { onTranscript, onStart, onStateChange, onLevel, disabled, stopSignal, showIdle = true, size = 'md' }, ref,
+  { onTranscript, onStart, onStateChange, onLevel, disabled, stopSignal, showIdle = true, size = 'md', onLiveText }, ref,
 ) {
   const { language, t } = useLanguage();
   const { trigger: haptic } = useHaptics();
   const [state, setStateRaw] = useState<VoiceState>('idle');
   const stateRef = useRef<VoiceState>('idle');
+  const liveRef = useRef(onLiveText);
+  liveRef.current = onLiveText;
+  const recogRef = useRef<any>(null);
+  const recogTextRef = useRef('');
+  const recogWorksRef = useRef(false);
+  const emitLive = useCallback(() => {
+    const fn = liveRef.current;
+    if (!fn) return;
+    if (recogWorksRef.current && recogTextRef.current) { fn(recogTextRef.current); return; }
+    const parts: string[] = [];
+    for (let i = 0; i < segCountRef.current; i++) parts.push(textsRef.current[i] ?? pendingPreviewRef.current[i] ?? '');
+    parts.push(liveTailRef.current);
+    fn(parts.filter(Boolean).join(' ').replace(/\s+/g, ' ').trim());
+  }, []);
+  const liveTailRef = useRef('');
+  const pendingPreviewRef = useRef<Record<number, string>>({});
+  const previewRef = useRef({ busy: false, at: 0 });
+  const stopRecognition = useCallback(() => {
+    const r = recogRef.current;
+    recogRef.current = null;
+    if (r) { try { r.onresult = r.onerror = r.onend = null; r.abort(); } catch { /* noop */ } }
+  }, []);
+  /** Browser speech recognition, only to show words instantly; the final text comes from the server. */
+  const startRecognition = useCallback(() => {
+    recogTextRef.current = '';
+    recogWorksRef.current = false;
+    const SR = (window as any).SpeechRecognition || (window as any).webkitSpeechRecognition;
+    // Electron ships the API without the service behind it: skip it there
+    if (!SR || !liveRef.current || /Electron/i.test(navigator.userAgent)) return;
+    try {
+      const r = new SR();
+      r.continuous = true;
+      r.interimResults = true;
+      r.lang = ({ es: 'es-ES', en: 'en-US', fr: 'fr-FR', de: 'de-DE', it: 'it-IT', pt: 'pt-PT', ru: 'ru-RU', ja: 'ja-JP', ko: 'ko-KR', zh: 'zh-CN', hi: 'hi-IN', ar: 'ar-SA' } as Record<string, string>)[language] || language;
+      r.onresult = (e: any) => {
+        let out = '';
+        for (let i = 0; i < e.results.length; i++) out += e.results[i][0].transcript;
+        recogTextRef.current = out.replace(/\s+/g, ' ').trim();
+        if (recogTextRef.current) recogWorksRef.current = true;
+        emitLive();
+      };
+      r.onerror = () => { recogWorksRef.current = false; recogRef.current = null; emitLive(); };
+      r.onend = () => { if (recogRef.current === r && stateRef.current === 'recording') { try { r.start(); } catch { /* noop */ } } };
+      r.start();
+      recogRef.current = r;
+    } catch { recogRef.current = null; }
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [language, emitLive]);
 
   const segRef = useRef<Segment | null>(null);
   const pendingRef = useRef<Promise<string>[]>([]);
@@ -204,15 +258,16 @@ const AudioRecorder = forwardRef<AudioRecorderHandle, AudioRecorderProps>(functi
       text = await send();
     }
     textsRef.current[index] = text;
+    emitLive();
     return text;
-  }, [language]);
+  }, [language, emitLive]);
 
   const newSegment = useCallback((stream: MediaStream): Segment => {
     const mime = mimeRef.current;
     const mr = mime ? new MediaRecorder(stream, { mimeType: mime }) : new MediaRecorder(stream);
     const seg: Segment = { mr, chunks: [], startedAt: Date.now(), peak: 0 };
     mr.ondataavailable = e => { if (e.data && e.data.size > 0) seg.chunks.push(e.data); };
-    mr.start(1000);
+    mr.start(liveRef.current ? 250 : 1000);
     quietSinceRef.current = 0;
     return seg;
   }, []);
@@ -242,6 +297,33 @@ const AudioRecorder = forwardRef<AudioRecorderHandle, AudioRecorderProps>(functi
     return p;
   }, [upload]);
 
+  /** live dictation v2: transcribe what has been said so far in the open piece, to show it at once.
+   *  The piece's final transcription replaces it when the piece closes. */
+  const maybePreview = (seg: Segment, age: number, now: number) => {
+    const pv = previewRef.current;
+    if (pv.busy || now - pv.at < PREVIEW_EVERY_MS || age < 900 || seg.peak < SPEECH_PEAK_RMS || !seg.chunks.length) return;
+    pv.busy = true;
+    pv.at = now;
+    const blob = new Blob(seg.chunks.slice(), { type: seg.mr.mimeType || mimeRef.current || 'audio/webm' });
+    const form = new FormData();
+    form.append('audio', blob, `preview.${extFor(blob.type)}`);
+    form.append('language', language);
+    form.append('duration_ms', String(Math.round(age)));
+    form.append('segment', '1');
+    const prev = segCountRef.current > 0 ? (textsRef.current[segCountRef.current - 1] || pendingPreviewRef.current[segCountRef.current - 1] || '') : '';
+    if (prev) form.append('context', prev.slice(-300));
+    fetch('/api/transcribe', { method: 'POST', credentials: 'include', headers: authHeaders(), body: form, signal: abortRef.current?.signal })
+      .then(r => (r.ok ? r.json() : null))
+      .then(d => {
+        if (d && segRef.current === seg && stateRef.current === 'recording') {
+          liveTailRef.current = String(d.transcript || '').trim();
+          emitLive();
+        }
+      })
+      .catch(() => { /* a preview is best effort */ })
+      .finally(() => { pv.busy = false; });
+  };
+
   /** Runs every 100 ms while recording: tracks the level and cuts a segment at a pause. */
   const segmentTick = useCallback(() => {
     const seg = segRef.current;
@@ -254,14 +336,18 @@ const AudioRecorder = forwardRef<AudioRecorderHandle, AudioRecorderProps>(functi
     else quietSinceRef.current = 0;
     if (!segmentingRef.current) return;
     const age = now - seg.startedAt;
+    if (liveRef.current && !recogWorksRef.current) maybePreview(seg, age, now);
     const quietFor = quietSinceRef.current ? now - quietSinceRef.current : 0;
-    const cut = (age >= SEG_MIN_MS && quietFor >= PAUSE_MS)
-      || (age >= SEG_SOFT_MS && quietFor >= SOFT_PAUSE_MS)
-      || age >= SEG_MAX_MS;
+    const L = liveRef.current ? LIVE_SEG : null;
+    const cut = (age >= (L ? L.min : SEG_MIN_MS) && quietFor >= (L ? L.pause : PAUSE_MS))
+      || (age >= (L ? L.soft : SEG_SOFT_MS) && quietFor >= (L ? L.softPause : SOFT_PAUSE_MS))
+      || age >= (L ? L.max : SEG_MAX_MS);
     if (!cut) return;
     try {
       const next = newSegment(stream);
       segRef.current = next;
+      pendingPreviewRef.current[segCountRef.current] = liveTailRef.current;
+      liveTailRef.current = '';
       void closeSegment(seg, false).catch(() => { /* reported when the dictation ends */ });
     } catch {
       segmentingRef.current = false; // this browser cannot run two recorders back to back
@@ -335,6 +421,12 @@ const AudioRecorder = forwardRef<AudioRecorderHandle, AudioRecorderProps>(functi
       meter(stream);
       tickRef.current = setInterval(segmentTick, 100);
       setState('recording');
+      chime('start');
+      liveTailRef.current = '';
+      pendingPreviewRef.current = {};
+      previewRef.current = { busy: false, at: 0 };
+      liveRef.current?.('');
+      startRecognition();
       haptic('medium');
       maxTimerRef.current = setTimeout(() => {
         if (stateRef.current === 'recording') stopRef.current();
@@ -352,7 +444,7 @@ const AudioRecorder = forwardRef<AudioRecorderHandle, AudioRecorderProps>(functi
         toast.error(t('aud.err.mic'));
       }
     }
-  }, [disabled, onStart, releaseMedia, setState, meter, newSegment, segmentTick, haptic, t]);
+  }, [disabled, onStart, releaseMedia, setState, meter, newSegment, segmentTick, haptic, t, startRecognition]);
 
   const stop = useCallback(async () => {
     if (stateRef.current !== 'recording') return;
@@ -362,6 +454,10 @@ const AudioRecorder = forwardRef<AudioRecorderHandle, AudioRecorderProps>(functi
     haptic('light');
     if (tickRef.current) { clearInterval(tickRef.current); tickRef.current = null; }
     const run = runRef.current;
+    stopRecognition();
+    chime('stop');
+    pendingPreviewRef.current[segCountRef.current] = liveTailRef.current;
+    liveTailRef.current = '';
     setState('transcribing');
     if (seg) void closeSegment(seg, true, releaseMedia).catch(() => { /* handled below */ });
     else releaseMedia();
@@ -377,6 +473,7 @@ const AudioRecorder = forwardRef<AudioRecorderHandle, AudioRecorderProps>(functi
       .replace(/\s+/g, ' ')
       .trim();
     abortRef.current = null;
+    liveRef.current?.('');
     setState('idle');
     if (text) {
       onTranscript(text);
@@ -387,7 +484,7 @@ const AudioRecorder = forwardRef<AudioRecorderHandle, AudioRecorderProps>(functi
     } else if (!text) {
       toast.info(t('aud.nospeech'));
     }
-  }, [haptic, releaseMedia, setState, closeSegment, onTranscript, t]);
+  }, [haptic, releaseMedia, setState, closeSegment, onTranscript, t, stopRecognition]);
 
   const stopRef = useRef(stop);
   stopRef.current = stop;
@@ -402,10 +499,12 @@ const AudioRecorder = forwardRef<AudioRecorderHandle, AudioRecorderProps>(functi
     segRef.current = null;
     pendingRef.current = [];
     if (seg) { try { seg.mr.stop(); } catch { /* noop */ } }
+    stopRecognition();
+    liveRef.current?.('');
     releaseMedia();
     haptic('light');
     setState('idle');
-  }, [haptic, releaseMedia, setState]);
+  }, [haptic, releaseMedia, setState, stopRecognition]);
 
   useImperativeHandle(ref, () => ({ start, stop: () => { void stop(); }, cancel }), [start, stop, cancel]);
   restartRef.current = () => { cancel(); setTimeout(() => { void start(); }, 120); };

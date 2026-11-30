@@ -5,6 +5,8 @@ def _ipv4_only_getaddrinfo(host, port, family=0, type=0, proto=0, flags=0):
 _socket.getaddrinfo = _ipv4_only_getaddrinfo
 import os
 from liquid55_launch import liquid55_enabled
+from solid55_launch import solid55_enabled
+from gas55 import gas55_enabled, is_gas55, gas55_engine, GAS55_IDENTITY, functional_base_prompt
 import json
 import re
 import base64
@@ -21,6 +23,7 @@ from dotenv import load_dotenv
 load_dotenv(os.path.join(os.path.dirname(__file__), '.env'))
 
 logger = logging.getLogger('deiza.ai')
+_GAS55_COMPAT_LOCK = threading.Lock()
 
 # ── Model endpoint ────────────────────────────────────────────────────────────
 # Every URL, key and model name comes from the environment (see .env.example), so the
@@ -534,6 +537,11 @@ LANGUAGE_NAMES = {
 }
 
 
+def _solid_identity(variant=None):
+    """Public name of the Solid tier: 5.5 once launched, 5 when the previous generation is selected."""
+    return 'Deiza Solid 5' if (variant == 'solid5' or not solid55_enabled()) else 'Deiza Solid 5.5'
+
+
 def _chat_gas_model() -> str:
     return (os.getenv('CHAT_MODEL_GAS') or os.getenv('CODE_MODEL_GAS') or '').strip()
 
@@ -541,9 +549,16 @@ def _chat_gas_model() -> str:
 def _apply_effort(engine, effort):
     """deiza auto v1: the user's effort (low | medium | high | max). medium keeps the automatic choice;
     engines without reasoning_effort (a non-reasoning fast model) are left as they are."""
+    if engine and engine.get('transport') == 'native_converse':
+        from gas55 import apply_gas55_effort
+        return apply_gas55_effort(engine, effort)
     if not engine or effort not in ('low', 'high', 'max') or engine.get('effort') is None:
         return engine
     engine = dict(engine)
+    if engine.get('effort_map'):
+        # liquid 6 v1: engines that reason before writing get one notch less, under a first-word deadline
+        engine['effort'] = engine['effort_map'].get(effort, engine['effort'])
+        return engine
     engine['effort'] = 'low' if effort == 'low' else 'high'
     if effort == 'max':
         engine['read_timeout'] = max(engine.get('read_timeout') or 90, 300)
@@ -630,8 +645,13 @@ class ModelService:
         }
         # Selectable variants (same billing tier as their parent key)
         self.variants = {
+            'gas45': ('fast', _m('gas')),  # pinned legacy; same billing tier
+            'gas55': ('fast', _m('gas')),  # explicit new selection; feature gate still required
             'liquid45': ('pro', _m('liquid45', _m('liquid'))),   # Liquid 4.5 — previous generation
-            'liquid51': ('pro', _m('liquid')),
+            'liquid51': ('pro', _m('liquid')),   # Liquid 5.1 — chosen from 'more models'
+            'liquid55': ('pro', _m('liquid')),   # Liquid 5.5 — previous generation in 'more models' (liquid 6 v1)
+            'free51': ('pro', _m('liquid')),     # plans v4: Free mode (Liquid 5.1 on the K2.5 engine)
+            'solid5': ('ultra', _m('solid')),   # Solid 5 — previous generation (K2.5 engine once Solid 5.5 is live)
         }
 
         # Per-model generation configs
@@ -835,6 +855,7 @@ Las imagenes markdown funcionan tambien dentro de PDFs y HTML (se insertan autom
 **PROHIBIDO — NUNCA HAGAS ESTO:**
 - NUNCA digas "no puedo", "no tengo la capacidad", "no me es posible", "no estoy en condiciones" ni ninguna variante de negacion de capacidad
 - NUNCA digas que no puedes generar PDFs, documentos, codigo, archivos ZIP, imagenes, busquedas web ni ningun otro artefacto — PUEDES hacer todo eso, siempre
+- FOTOS: Deiza Image CREA imagenes y EDITA fotos, tambien las que te manda el usuario (corte de pelo o peinado, color de pelo, barba, edad, retoque de cara o piel, maquillaje, ropa, fondo, luz, estilo, añadir o quitar personas u objetos). Esa edicion la lanza el sistema automaticamente cuando el usuario la pide. Si aun asi te llega a ti una peticion de cambiar una foto, NUNCA digas que no puedes editar fotos ni recomiendes Photoshop, Instagram, TikTok, Lightroom ni otras apps: confirma en una sola frase el cambio exacto que vas a hacer (por ejemplo: "¿Te hago un corte juvenil, degradado corto y despeinado por arriba?") y en cuanto el usuario responda, Deiza Image lo hace.
 - NUNCA digas que no puedes acceder a internet — TIENES busqueda web integrada en tiempo real y la usas de forma nativa
 - NUNCA digas que eres "solo un modelo de lenguaje" ni que tienes "limitaciones" — eres Deiza, un sistema multiagente completo
 - Si el usuario pide algo que si puedes hacer (PDF, codigo, busqueda, documento, etc): HAZLO directamente, sin explicar que "normalmente no podrias" ni dar excusas
@@ -954,6 +975,7 @@ PDF artifact format:
 **FORBIDDEN — NEVER DO THIS:**
 - NEVER say "I can't", "I'm unable to", "I don't have the ability", "I'm not able to" or any variant of capability denial
 - NEVER say you cannot generate PDFs, documents, code, ZIP files, images, web searches or any artifact — you CAN do all of that, always
+- PHOTOS: Deiza Image CREATES images and EDITS photos, including the ones the user sends (haircut or hairstyle, hair colour, beard, age, face or skin retouch, makeup, clothes, background, lighting, style, adding or removing people or objects). The system launches that edit automatically when the user asks for it. If a request to change a photo still reaches you, NEVER say you cannot edit photos and never recommend Photoshop, Instagram, TikTok, Lightroom or other apps: confirm in one sentence the exact change you will make (for example: "Shall I give him a young haircut, short fade and messy on top?") and as soon as the user answers, Deiza Image does it.
 - NEVER say you cannot access the internet — you HAVE built-in real-time web search and use it natively
 - NEVER say you are "just a language model" or that you have "limitations" — you are Deiza, a complete multiagent system
 - If the user asks for something you CAN do (PDF, code, search, document, etc): DO IT directly, without explaining that "normally you couldn't" or making excuses
@@ -1358,31 +1380,35 @@ Your sole mission is to analyze data, create charts, tables, dashboards, and ext
                 return k
         return 'fast'
 
+    @staticmethod
+    def _norm_intent_text(text: str) -> str:
+        import unicodedata
+        return ''.join(
+            c for c in unicodedata.normalize('NFKD', (text or '').lower())
+            if not unicodedata.combining(c)
+        )
+
     _IMAGE_KEYWORDS = re.compile(
-        r'\b(imagen|imagenes|im\u00e1gen|im\u00e1genes|foto|fotos|dibuj\w*|ilustra\w*|logo|logotipo|'
-        r'cartel|p\u00f3ster|poster|wallpaper|retrato|sticker|pegatina|portada|banner|icono|avatar|'
-        r'render|pinta\w*|fondo de pantalla|miniatura|thumbnail|image|picture|photo|draw\w*|'
-        r'illustrat\w*|sketch|painting|retoca\w*|recorta\w*)\b', re.IGNORECASE)
+        r'\b(imagen|imagenes|foto|fotos|fotografia|fotografias|dibuj\w*|ilustra\w*|logo|logotipo|'
+        r'cartel|poster|flyer|folleto|wallpaper|retrato|selfie|meme|sticker|pegatina|portada|banner|icono|avatar|'
+        r'render|pinta\w*|fondo de pantalla|miniatura|thumbnail|image|images|picture|pictures|photo|photos|draw\w*|'
+        r'illustrat\w*|sketch|painting|artwork|retoca\w*|recorta\w*)\b', re.IGNORECASE)
 
-    # Strong verbs that clearly mean CREATE/edit an image
+    # Strong verbs/phrases that clearly mean CREATE/generate/edit an image
     _IMAGE_GENERATE_VERBS = re.compile(
-        r'\b(genera|generar|generame|generame? una|crea|crear|creame|creame? una|'
-        r'dibuja|dibujame|pinta|pintame|ilustra|ilustrame|'
-        r'haz(me)? una (imagen|im\u00e1gen|ilustraci\u00f3n|ilustracion|foto|logo|wallpaper|avatar)|'
-        r'wallpaper|avatar|logotipo|disena|dise\u00f1a|retoca|recorta)\b', re.IGNORECASE)
+        r'\b(genera\w*|crea\w*|dibuja\w*|pinta\w*|ilustra\w*|disena\w*|renderiza\w*|'
+        r'haz(me|nos)?|haces|hacer(me)?|me\s+(haces|creas|generas|das|pones|sacas|dibujas|pintas)|'
+        r'puedes\s+(hacer|crear|generar|dibujar|pintar|disenar|dar|sacar|poner)(me|nos)?|'
+        r'quiero\s+(una?|otra|mas|ver\s+una?)|dame\s+(una?|otra|mas)|pon(me)?\s+(una?|otra)|'
+        r'saca(me)?\s+una|wallpaper|avatar|logotipo|retoca\w*|recorta\w*|'
+        r'make|create|draw|generate|design|paint|render|give\s+me|i\s+want)\b', re.IGNORECASE)
 
-    # Requests to FETCH real photos from the web (NOT AI-generated images)
+    # Requests explicitly asking to FETCH real photos from the web (NOT AI-generated images)
     _WEB_PHOTO_REQUEST = re.compile(
-        r'(?i)(manda(me)?\s+(una\s+|la\s+|unas\s+)?(fotos?|im\u00e1genes?|imagenes?)|'
-        r'env[i\u00ed]a(me)?\s+(una\s+|la\s+|unas\s+)?(fotos?|im\u00e1genes?|imagenes?)|'
-        r'busca(me)?\s+(una\s+|la\s+|unas\s+)?(fotos?|im\u00e1genes?|imagenes?)|'
-        r'buscar\s+(fotos?|im\u00e1genes?|imagenes?)|'
-        r'pon(me)?\s+(fotos?|im\u00e1genes?|imagenes?)|'
-        r'saca(me)?\s+(fotos?|im\u00e1genes?|imagenes?)|'
-        r'muestra(me)?\s+(las\s+|unas\s+|la\s+)?(fotos?|im\u00e1genes?|imagenes?)|'
-        r'\b(fotos?|im\u00e1genes?|imagenes?)\s+reales\b|'
-        r'\b(foto|fotos|im\u00e1gen|im\u00e1genes|imagen|imagenes)'
-        r'\s+(de|en|sobre)\b|\bvia\s+(fotos?|im\u00e1genes?|imagenes?)\b)')
+        r'(?i)(\bbusca(me|r)?\s+(?:unas?\s+|las?\s+)?(?:fotos?|imagenes?)\b|'
+        r'\b(?:fotos?|imagenes?)\s+(?:reales|de\s+internet|de\s+google|en\s+google|de\s+wikipedia|historicas?|verdaderas?)\b|'
+        r'\b(?:manda|envia|muestra|ensena)(?:me)?\s+(?:unas?\s+|las?\s+)?(?:fotos?|imagenes?)\s+(?:reales|de\s+internet|de\s+google)\b|'
+        r'\bvia\s+(?:fotos?|imagenes?)\b)')
 
     # Academic, homework, exam, and problem-solving keywords (NEVER treated as image generation/editing)
     _STUDENT_PROBLEM_KEYWORDS = re.compile(
@@ -1422,56 +1448,108 @@ Your sole mission is to analyze data, create charts, tables, dashboards, and ext
         r')'
     )
 
-    def detect_image_intent(self, message: str, has_image_files: bool = False) -> bool:
-        """Two-stage check: fast pattern matching, then strict LLM classification.
+    # photo edit v2: changes to how the person or thing in the photo looks. Matched on the
+    # accent-free text ("tíñele" -> "tinele"). Imperatives with -le/-la point at the subject of
+    # the photo ("ponle un corte juvenil", "cámbiale la ropa", "hazle más joven").
+    _PHOTO_EDIT_PATTERNS_V2 = re.compile(
+        r'\b('
+        r'ponle(?!\s+(una\s+)?(nota|puntuacion|titulo|nombre))|ponla|hazle|hazla\s+(mas|menos)|hazlo\s+(mas|menos)|'
+        r'cambiale|cambiala|cambialo|quitale|quitala|quitalo|anadele|agregale|tinele|tinela|cortale|peinale|peinala|'
+        r'maquillale|maquillala|vistele|vistela|disfrazale|disfrazala|rejuvenece\w*|envejece\w*|'
+        r'corte\s+(de\s+pelo|juvenil|moderno|degradado|militar|mullet|bob|corto|largo|nuevo|actual|a\s+la\s+moda)|'
+        r'peinado|tinte\b|tine\w*\s+el\s+pelo|(pelo|cabello)\s+(corto|largo|rubio|moreno|castano|pelirrojo|rizado|liso|azul|rosa|verde|blanco|canoso)|'
+        r'(mas|menos)\s+(joven|viej\w*|mayor|delgad\w*|guap\w*|musculos\w*|alt[oa]|baj[oa])|con\s+\d+\s+anos\s+(menos|mas)|'
+        r'que\s+(parezca|salga|aparezca|lleve)\b|como\s+si\s+fuera|'
+        r'(cambia|quita|anade|agrega|pon|haz)(r|me)?\s+(el|la|los|las|su|sus)\s+(pelo|cabello|barba|bigote|ropa|camisa|camiseta|'
+        r'chaqueta|vestido|gafas|fondo|cielo|color|colores|luz|iluminacion|cara|piel|ojos|sonrisa|expresion|peinado|corte)|'
+        r'en\s+(blanco\s+y\s+negro|sepia)|'
+        r'haircut|hairstyle|make\s+(him|her|them|me|it)\s+(look\s+)?(younger|older|\w+er)\b|give\s+(him|her|them|me)\b|'
+        r'change\s+(his|her|their|my|the)\s+\w+|remove\s+the\s+\w+|add\s+(a|an|some)\s+\w+\s+to'
+        r')'
+    )
+
+    def detect_image_intent(self, message: str, has_image_files: bool = False,
+                            context: str = '', earlier: bool = False) -> bool:
+        """Two-stage check: fast pattern matching, then LLM classification.
         Returns True when the user is asking to GENERATE or GRAPHICALLY EDIT an image.
         Photos of homework, math problems, exams, or requests like 'hazmelo', 'resuelve',
-        or empty text return False so they flow into the normal chat and get solved."""
+        or empty text return False so they flow into the normal chat and get solved.
+        photo edit v2: `earlier=True` means the photo is not in this message but earlier in the
+        chat; `context` is the assistant's last answer (so "sí, hazlo" after "¿te hago un corte
+        juvenil?" is understood)."""
         clean_msg = (message or '').strip()
+        norm_msg = self._norm_intent_text(clean_msg)
 
-        # 1. When an image is attached:
+        # 1. When an image is attached (now or earlier in the chat):
         if has_image_files:
             # If user sent no text, or just whitespace/punctuation, they uploaded a photo for analysis/solving
             if not clean_msg or re.match(r'^[\s\.,\?!:;¿?¡!-_]*$', clean_msg):
                 return False
 
+            has_visual_edit = bool(
+                self._PHOTO_EDIT_PATTERNS.search(clean_msg)
+                or self._PHOTO_EDIT_PATTERNS.search(norm_msg)
+                or self._PHOTO_EDIT_PATTERNS_V2.search(norm_msg)
+                or (self._IMAGE_KEYWORDS.search(norm_msg) and re.search(
+                    r'\b(genera\w*|crea\w*|haz(me)?|hacer(me)?|me\s+haces|puedes\s+(?:hacer|crear|generar|editar|cambiar|poner)|'
+                    r'edita\w*|modifica\w*|cambia\w*|pon(le|me)?|quita(le|me)?|borra\w*|mejora\w*|transforma\w*|convierte\w*|'
+                    r'quiero\s+una|dame\s+una)\b', norm_msg))
+            )
+
             # If user asks to solve/explain academic exercises, homework, exam, or general "hazmelo"/"haz esto"
-            if self._STUDENT_PROBLEM_KEYWORDS.search(clean_msg):
-                # Unless they explicitly asked to graphically edit the photo itself:
-                if not self._PHOTO_EDIT_PATTERNS.search(clean_msg):
+            # (a confirmation like "sí, hazlo" after an edit was offered is left to the classifier, which sees it)
+            if (self._STUDENT_PROBLEM_KEYWORDS.search(clean_msg) or self._STUDENT_PROBLEM_KEYWORDS.search(norm_msg)) \
+                    and not (earlier and context):
+                if not has_visual_edit:
                     return False
 
-            # If it explicitly matches visual photo editing patterns, return True immediately
-            if self._PHOTO_EDIT_PATTERNS.search(clean_msg):
+            # If it explicitly matches visual photo editing/generation patterns, return True immediately
+            if has_visual_edit:
                 return True
 
         # 2. When NO image is attached:
         if not has_image_files:
             # Must contain image-related keywords
-            if not self._IMAGE_KEYWORDS.search(clean_msg):
+            if not self._IMAGE_KEYWORDS.search(norm_msg):
                 return False
             # Fetch-real-photos intent must NOT be treated as AI image generation
-            if self._WEB_PHOTO_REQUEST.search(clean_msg) and not self._IMAGE_GENERATE_VERBS.search(clean_msg):
+            if self._WEB_PHOTO_REQUEST.search(norm_msg):
                 return False
+            # Explicit generation verbs + image keyword -> generate immediately without an extra LLM hop
+            if self._IMAGE_GENERATE_VERBS.search(norm_msg) and not re.search(
+                r'\b(que\s+(es|son|significa)|como\s+(se|puedo|hacer|funciona)|explica\w*|analiza\w*|describe\w*|pdf|word|docx|pptx|presentacion|diapositiva)\b',
+                norm_msg
+            ):
+                return True
 
-        # 3. LLM classification fallback with comprehensive system instructions
+        # 3. LLM classification fallback.
+        # photo edit v2: Deiza's image model edits photos, so any change to how the photo looks is YES.
+        # The old wording ("only if explicit") answered NO to "ponle un corte juvenil" and the chat
+        # then told the user to use Photoshop.
         try:
             instruction = (
-                'You are a strict intent classifier. The user message may ask the assistant to '
-                'CREATE a new image (from scratch), or GRAPHICALLY EDIT/MODIFY an attached photo, or NEITHER.\n'
-                'CRITICAL RULES FOR ATTACHED PHOTOS:\n'
-                '- Photos attached by users are very frequently homework, school/university exercises, math problems, '
-                'exams, tests, or textbooks to READ, TRANSCRIBE, SOLVE, or EXPLAIN. This is NEITHER (answer NO).\n'
-                '- Phrases like "hazlo", "hazmelo", "haz esto", "hazme este", "hazme el 2", "solución", '
-                '"corrígeme esto", "completa", "rellena", "ayuda", "qué da esto", "puedes hacerlo?" or empty text '
-                'mean the student wants the assistant to SOLVE or EXPLAIN the exercises in the photo using text. '
-                'This is NOT an image editing request. Answer NO.\n'
-                '- Only answer YES for image editing if the user explicitly asks for visual, graphic, or aesthetic modifications '
-                'to the photo itself (e.g. "cambia el fondo por una playa", "ponle un sombrero", "hazlo estilo anime", '
-                '"quítale las gafas", "borra a la persona de la derecha", "cambia el color de la camiseta", "retoca la foto").\n'
+                'You are an intent classifier for Deiza, an assistant whose image model can both CREATE images '
+                'and EDIT photos (including photos of real people sent by the user). Decide whether the user wants '
+                'an image produced now: a brand-new image, or a modified version of the photo (attached now or '
+                'shared earlier in the chat).\n'
+                'Answer YES when the user asks to change how the photo, or anyone or anything in it, looks: haircut '
+                'or hairstyle, hair colour, beard, age (younger/older), skin or face retouch, makeup, clothes, '
+                'accessories, body, expression, pose, background, sky, lighting, colours, filters, an art style '
+                '(anime, oil painting, cartoon...), adding or removing people or objects, or to make a new image '
+                'based on the photo. Indirect wording counts ("ponle un corte juvenil", "¿cómo quedaría con el pelo '
+                'rubio?", "que parezca más joven", "a ver con barba"). Also YES when the user accepts or confirms an '
+                'image edit or image the assistant has just offered ("sí", "vale", "hazlo", "dale", "perfecto").\n'
+                'Answer NO when the user wants only text about the photo: read or transcribe it, solve or explain '
+                'exercises, homework or exams in it ("hazlo", "hazme el 2", "resuélvelo" about an exercise are NO), '
+                'describe or identify something, give an opinion, advice or information, or ask a general question.\n'
                 'Answer with exactly one word: YES or NO.'
             )
-            ctx = ' [The user attached a photo.]' if has_image_files else ''
+            ctx = ''
+            if context:
+                ctx += f'\n[Previous assistant message: {context[:500]}]'
+            if has_image_files:
+                ctx += ('\n[A photo was shared earlier in this chat.]' if earlier
+                        else '\n[The user attached a photo.]')
             contents = [{'role': 'user', 'parts': [{'text': clean_msg[:600] + ctx}]}]
             url, headers = _model_request(self.models['lite'], 'generateContent')
             payload = {
@@ -1616,6 +1694,15 @@ Your sole mission is to analyze data, create charts, tables, dashboards, and ext
                 mime = f.get('mime_type', '')
                 if raw and mime.startswith('image/'):
                     parts.append({'inline_data': {'mime_type': mime, 'data': raw}})
+            if parts:
+                # photo edit v2: an edit keeps the photo; only the requested change is made.
+                prompt = (
+                    'Edit the photo above according to the request below. Keep the same person or people '
+                    '(identity, facial features, skin tone, expression), the same framing, pose, lighting and '
+                    'background, unless the request asks to change them. Apply the requested change fully and '
+                    'realistically, so it looks like a real photo of the result (or in the style the request asks '
+                    'for). Return the edited image.\n\nRequest: ' + (prompt or '')
+                )
             parts.append({'text': prompt})
 
             def _call(model_name, extra_text=None, timeout=180):
@@ -1631,30 +1718,59 @@ Your sole mission is to analyze data, create charts, tables, dashboards, and ext
                     'generationConfig': gen_cfg,
                     'safetySettings': SAFETY_UNRESTRICTED,
                 }
-                req = urllib.request.Request(u, data=json.dumps(payload).encode(), headers=h, method='POST')
-                try:
-                    with urllib.request.urlopen(req, timeout=timeout) as resp:
-                        return json.loads(resp.read())
-                except urllib.error.HTTPError as e:
-                    body = e.read().decode(errors='ignore')
-                    if e.code == 400 and ('safety' in body.lower() or 'imageconfig' in body.lower() or 'aspect' in body.lower()):
-                        payload.pop('safetySettings', None)
-                        if 'safety' not in body.lower():
-                            payload['generationConfig'].pop('imageConfig', None)
-                        req = urllib.request.Request(u, data=json.dumps(payload).encode(), headers=h, method='POST')
+                for retry in range(2):
+                    if retry:
+                        time.sleep(2.0 * retry)
+                    req = urllib.request.Request(u, data=json.dumps(payload).encode(), headers=h, method='POST')
+                    try:
                         with urllib.request.urlopen(req, timeout=timeout) as resp:
                             return json.loads(resp.read())
-                    logger.error(f'Image generation HTTP {e.code} on {model_name}: {body[:200]}')
-                    return None
+                    except urllib.error.HTTPError as e:
+                        body = e.read().decode(errors='ignore')
+                        if e.code == 400 and ('safety' in body.lower() or 'imageconfig' in body.lower() or 'aspect' in body.lower()):
+                            payload.pop('safetySettings', None)
+                            if 'safety' not in body.lower():
+                                payload['generationConfig'].pop('imageConfig', None)
+                            req2 = urllib.request.Request(u, data=json.dumps(payload).encode(), headers=h, method='POST')
+                            try:
+                                with urllib.request.urlopen(req2, timeout=timeout) as resp2:
+                                    return json.loads(resp2.read())
+                            except urllib.error.HTTPError as e2:
+                                body2 = e2.read().decode(errors='ignore')
+                                logger.error(f'Image generation HTTP {e2.code} on {model_name} (retry 400): {body2[:200]}')
+                                return None
+                            except Exception as e2:
+                                logger.warning(f'Image generation retry error on {model_name}: {e2}')
+                                return None
+                        if e.code in (429, 500, 502, 503, 504) and retry == 0:
+                            logger.warning(f'Image generation HTTP {e.code} on {model_name}; retrying once')
+                            continue
+                        logger.error(f'Image generation HTTP {e.code} on {model_name}: {body[:200]}')
+                        return None
+                    except Exception as e:
+                        logger.warning(f'Image generation request error on {model_name} (attempt {retry + 1}): {e}')
+                        if retry == 0:
+                            continue
+                        return None
+                return None
 
             def _extract(d):
                 if not d:
                     return None, '', ''
                 cand = d.get('candidates', [{}])[0]
                 out_parts = cand.get('content', {}).get('parts', [])
-                img = next((p['inlineData'] for p in out_parts if 'inlineData' in p), None)
+                # Skip thought preview images first so we return the final rendered picture (like Novareel)
+                img = next(
+                    ((p.get('inlineData') or p.get('inline_data')) for p in out_parts
+                     if (p.get('inlineData') or p.get('inline_data')) and not p.get('thought')),
+                    None,
+                )
                 if not img:
-                    img = next((p['inline_data'] for p in out_parts if 'inline_data' in p), None)
+                    img = next(
+                        ((p.get('inlineData') or p.get('inline_data')) for p in out_parts
+                         if (p.get('inlineData') or p.get('inline_data'))),
+                        None,
+                    )
                 text = ''.join(p.get('text', '') for p in out_parts if p.get('text') and not p.get('thought')).strip()
                 return img, text, cand.get('finishReason', '')
 
@@ -2029,6 +2145,12 @@ Your sole mission is to analyze data, create charts, tables, dashboards, and ext
         try:
             return self._video_clip(prompt, files=files, aspect_ratio=aspect_ratio, duration=duration)
         except self.VideoError as e:
+            if e.reason == 'quota':
+                try:
+                    logger.warning('Video quality quota hit; falling back to Video fast model')
+                    return self._video_clip(prompt, files=files, aspect_ratio=aspect_ratio, duration=duration, fast=True)
+                except self.VideoError as e2:
+                    return {'error': e2.reason, 'detail': e2.detail}
             return {'error': e.reason, 'detail': e.detail}
 
     @staticmethod
@@ -2931,7 +3053,8 @@ GENERATION RULES:
         return ''.join(p.get('text', '') for p in parts).strip()
 
     def _call_api(self, model_name: str, contents: list, system_instruction: str = None,
-                  use_web: bool = True, timeout: int = 40) -> dict:
+                  use_web: bool = True, timeout: int = 40, total_timeout: float = None,
+                  max_output_tokens: int = None) -> dict:
         """Make a raw REST call to the model endpoint.
 
         use_web=False skips the googleSearch grounding tool (much faster, ~1-3s).
@@ -2943,10 +3066,12 @@ GENERATION RULES:
         url, headers = _model_request(model_name, 'generateContent')
 
         model_key = self._get_model_key(model_name)
-        if model_key in ('gas', 'fast'):
-            if 'thinkingConfig' in self.gen_configs.get(model_key, {}):
-                self.gen_configs[model_key].pop('thinkingConfig', None)
         gen_config = dict(self.gen_configs.get(model_key, self.gen_configs['fast']))
+        if model_key in ('gas', 'fast'):
+            gen_config.pop('thinkingConfig', None)
+        if max_output_tokens:
+            gen_config['maxOutputTokens'] = max(256, min(int(max_output_tokens), 8192))
+        deadline = time.monotonic() + total_timeout if total_timeout else None
 
         payload = {'contents': contents}
         if system_instruction:
@@ -2969,8 +3094,11 @@ GENERATION RULES:
             u, hdrs = (url, headers) if target == model_name else _model_request(target, 'generateContent')
             req = urllib.request.Request(u, data=body, headers=hdrs, method='POST')
             for attempt in range(2):
+                remaining = deadline - time.monotonic() if deadline else timeout
+                if remaining <= 0:
+                    raise last_err or TimeoutError('Search deadline reached')
                 try:
-                    with urllib.request.urlopen(req, timeout=timeout) as resp:
+                    with urllib.request.urlopen(req, timeout=min(timeout, remaining)) as resp:
                         _d = json.loads(resp.read())
                         _usage_add_meta(_d.get('usageMetadata') if isinstance(_d, dict) else None)
                         return _d
@@ -2983,6 +3111,8 @@ GENERATION RULES:
                         continue
                     last_err = Exception(f'Model API error {e.code}: {err_body[:200]}')
                     if e.code == 429 and attempt == 0:
+                        if deadline and deadline - time.monotonic() < 1.5:
+                            raise last_err
                         time.sleep(1.2)
                         continue
                     if e.code in (429, 500, 502, 503, 504):
@@ -3053,14 +3183,26 @@ GENERATION RULES:
                     return 'liquid'
         return model_key
 
-    def _send_message_engine(self, message, history, model, files, language, memory_context):
+    def _send_message_engine(self, message, history, model, files, language, memory_context, variant=None, effort=None):
         """The legacy non-streaming endpoint uses the same engines and history as chat."""
         usage = {}
         chunks = self.stream_message(message=message, history=history, model=model, files=files,
-                                     language=language, memory_context=memory_context, usage_sink=usage)
-        text = re.sub(r'\x00[^\x00]*\x00', '', ''.join(chunks)).strip()
-        artifact = self._extract_artifact(text)
+                                     language=language, memory_context=memory_context, usage_sink=usage, variant=variant, effort=effort)
+        from gas55 import GAS55OutputLimitError
         from models import usage_units
+        parts = []
+        try:
+            for chunk in chunks:
+                parts.append(chunk)
+        except GAS55OutputLimitError as exc:
+            # JSON endpoints need the same partial text and reported cost as
+            # streaming; do not parse an unfinished artifact as a deliverable.
+            exc.partial_content = re.sub(r'\x00[^\x00]*\x00', '', ''.join(parts)).strip()
+            exc.tokens_used = usage_units(usage.get('prompt', 0), usage.get('output', 0),
+                                         cached=usage.get('cached', 0), reasoning=usage.get('reasoning', 0))
+            raise
+        text = re.sub(r'\x00[^\x00]*\x00', '', ''.join(parts)).strip()
+        artifact = self._extract_artifact(text)
         units = usage_units(usage.get('prompt', 0), usage.get('output', 0),
                             cached=usage.get('cached', 0), reasoning=usage.get('reasoning', 0))
         return {'content': text, 'artifact': artifact, 'tokens_used': units, 'model': model}
@@ -3073,6 +3215,8 @@ GENERATION RULES:
         files: List[Dict] = None,
         language: str = 'en',
         memory_context: str = None,
+        variant: str = None,
+        effort: str = None,
     ) -> Dict[str, Any]:
         """
         Send a message to the model API and get a response.
@@ -3087,8 +3231,10 @@ GENERATION RULES:
         Returns:
             Dictionary with content, artifact (if any), and token usage
         """
-        if os.getenv('CODE_API_KEY') or os.getenv('SOLID_API_KEY'):
-            return self._send_message_engine(message, history, model, files, language, memory_context)
+        if variant == 'gas55' and not gas55_enabled():
+            raise ValueError('GAS 5.5 is not enabled')
+        if os.getenv('CODE_API_KEY') or os.getenv('SOLID_API_KEY') or is_gas55(model, variant):
+            return self._send_message_engine(message, history, model, files, language, memory_context, variant=variant, effort=effort)
         try:
             model_key = model if model in self.models else 'fast'
             model_key = self._auto_upgrade_for_images(model_key, files)
@@ -3109,6 +3255,8 @@ GENERATION RULES:
                 'ultra': ('Deiza Solid 5', 'razonamiento profundo y metodico, programacion, investigacion y arquitectura'),
             }
             tier_name, tier_desc = tier_names.get(model_key, tier_names['liquid'])
+            if model_key in ('solid', 'ultra'):
+                tier_name = _solid_identity()
             system_prompt += (f'\n\n---\n**Modelo activo:** Actualmente estas ejecutandote como **{tier_name}**, '
                               f'especializado en {tier_desc}. REGLA DE IDENTIDAD: eres {tier_name}. JAMAS digas que eres otro '
                               f'nivel o version. Cuando te pregunten que modelo eres, responde: "Soy {tier_name}, el nivel de '
@@ -3193,11 +3341,20 @@ GENERATION RULES:
     # ── Solid 5 ────────────────────────────────────────────────────────────────
     # Solid 5 answers on its own OpenAI-compatible endpoint. Research
     # goes through a web_search tool backed by Google Search grounding, so answers keep live sources.
-    def _solid5_search(self, query: str, language: str):
-        """One grounded web search. Returns (text for the model, [source dicts])."""
-        ask = (f'Busca en la web y resume con datos concretos, cifras y fechas: {query}' if language == 'es'
-               else f'Search the web and summarise with concrete facts, figures and dates: {query}')
-        data = self._call_api(self.models['fast'], [{'role': 'user', 'parts': [{'text': ask}]}], use_web=True, timeout=35)
+    def _solid5_search(self, query: str, language: str, brief: bool = False):
+        """One grounded web search. Returns (text for the model, [source dicts]).
+
+        brief (gas fast search v1): GAS 5.5 rewrites the findings itself, so a short list of facts is
+        enough and comes back 0.5-2 s sooner than a long summary, with the same sources."""
+        if brief:
+            ask = (f'Busca en la web y resume en un máximo de 8 viñetas breves los datos concretos (cifras, fechas, nombres): {query}'
+                   if language == 'es' else
+                   f'Search the web and list at most 8 short bullets with the concrete facts (figures, dates, names): {query}')
+        else:
+            ask = (f'Busca en la web y resume con datos concretos, cifras y fechas: {query}' if language == 'es'
+                   else f'Search the web and summarise with concrete facts, figures and dates: {query}')
+        data = self._call_api(self.models['fast'], [{'role': 'user', 'parts': [{'text': ask}]}], use_web=True, timeout=35,
+                              max_output_tokens=1000 if brief else None)
         cand = (data.get('candidates') or [{}])[0]
         text = ''.join(p.get('text', '') for p in cand.get('content', {}).get('parts', []) if not p.get('thought')).strip()
         srcs = []
@@ -3220,10 +3377,14 @@ GENERATION RULES:
     def _chat_engine(self, model_key: str, contents: list, message: str, files, mode: str, variant: str = None):
         """Chat engines on cloud (chat engines v1). model/the image endpoint is only for image generation and
         editing, plus the emergency chain when an cloud engine cannot answer.
-          Solid 5    -> the model K3 (API 2)
+          Solid 5.5  -> the model K3.1 (API 2, SOLID55_MODEL) since 9-nov-2026; live from SOLID55_AT (7-nov-2026) or SOLID55=1 in .env
+          Liquid 6   -> the model K3 (API 2), see liquid6_launch (launched 9-nov-2026)
+          Solid 5    -> the model K2.5 (API 1), high effort, once Solid 5.5 is live (before that it was the K3 engine)
           Liquid 5.5 -> the model K3 (API 2), adaptive effort; only with LIQUID55=1 in .env (launch 12-oct-2026)
-          Liquid 5.1 -> the model K2.5 (API 1), vision and tools; also the fallback of both engines above
+          Liquid 5.1 -> CODE_MODEL_LIQUID51 (API 1, the lighter model) when set, otherwise the model K2.5; K2.5 is also the fallback of the engines above
           Gas 4.5    -> the fast model (API 1); the vision model (API 1) when the turn carries an image"""
+        if is_gas55(model_key, variant):
+            return gas55_engine()
         engine_url = os.getenv('CODE_API_URL', '')
         engine_key = os.getenv('CODE_API_KEY', '')
         # liquid 5.5 v1: the Liquid 5.1 engine is also the fallback of Solid 5 and Liquid 5.5 when their account is saturated
@@ -3238,16 +3399,50 @@ GENERATION RULES:
         k3 = ({'url': os.getenv('SOLID_API_URL', ''),
                'key': os.getenv('SOLID_API_KEY', ''), 'model': os.getenv('CODE_MODEL_SOLID', ''),
                'vision': True} if os.getenv('SOLID_API_KEY') else None)
+        if variant == 'free51' and k25:
+            # plans v4: Free mode — Liquid 5.1 on the K2.5 engine, answered by Gas if it is saturated
+            return dict(k25, name='Liquid 5.1', effort=('low' if adaptive == 'low' else 'medium'),
+                        fallback=dict(gpt120) if gpt120 else None)
+        if model_key in ('solid', 'ultra') and variant == 'solid5' and solid55_enabled() and k25:
+            # Solid 5 after the Solid 5.5 launch: the K2.5 engine, deep reasoning, answered by Gas if it is saturated
+            return dict(k25, name='Solid 5', effort='high', read_timeout=240, fallback=dict(gpt120) if gpt120 else None)
         if model_key in ('solid', 'ultra') and k3:
             k25_fb = dict(k25, effort='high', read_timeout=180, fallback=dict(gpt120) if gpt120 else None) if k25 else (dict(gpt120) if gpt120 else None)
+            if solid55_enabled():
+                # solid 5.5 k3.1 v1: Solid 5.5 runs on K3.1 (same account, 1,048,576 tokens); K3 is Liquid 6's
+                return dict(k3, name='Solid 5.5', model=os.getenv('SOLID55_MODEL', '').strip() or '',
+                            context_window=1048576,
+                            effort='high', read_timeout=300,
+                            # fallback twin v1: K3 (own quota, vision) before dropping to K2.5
+                            fallback=dict(k3, name='Solid 5.5', context_window=1048576, effort='high',
+                                          read_timeout=300, fallback=k25_fb))
             return dict(k3, name='Solid 5', effort='high', read_timeout=300, fallback=k25_fb)
+        from liquid6_launch import liquid_generation, liquid6_enabled, liquid6_engine
+        generation = liquid_generation(model_key, variant)
+        if generation == '6':
+            # liquid 6 k3 v1: K3 on API 2 with a bounded first word; Liquid 5.5 (K2.5) answers when it is slow or down
+            k25_fb = dict(k25, name='Liquid 5.5', effort=adaptive, read_timeout=120,
+                          fallback=dict(gpt120) if gpt120 else None) if k25 else (dict(gpt120) if gpt120 else None)
+            # fallback twin v1: K3.1 (own quota, vision) answers as Liquid 6 before dropping to K2.5
+            _l6_twin = (dict(k3, name='Liquid 6', model=os.getenv('SOLID55_MODEL', '').strip() or '', effort=adaptive,
+                             context_window=256000, read_timeout=180, fallback=k25_fb) if k3 else k25_fb)
+            l6 = liquid6_engine(adaptive, fallback=_l6_twin)
+            if l6:
+                return l6
+            if k25_fb:
+                return dict(k25_fb, name='Liquid 6')
+        if generation == '5.5' and liquid6_enabled() and k25:
+            # liquid 6 v1: Liquid 5.5 moves to the engine Liquid 5.1 used; Liquid 5.1 is retired
+            return dict(k25, name='Liquid 5.5', effort=adaptive)
         if model_key in ('liquid', 'pro') and k3 and variant not in ('liquid51', 'liquid45') and liquid55_enabled():
             k25_fb = dict(k25, effort=adaptive, read_timeout=180, fallback=dict(gpt120) if gpt120 else None) if k25 else (dict(gpt120) if gpt120 else None)
             return dict(k3, name='Liquid 5.5', effort=adaptive, read_timeout=180, fallback=k25_fb)
         if not engine_key:
             return None
         if model_key in ('liquid', 'pro'):
-            return k25
+            # Liquid 5.1 may run on its own lighter model; without CODE_MODEL_LIQUID51 it keeps the K2.5 engine
+            lighter = os.getenv('CODE_MODEL_LIQUID51', '').strip()
+            return dict(k25, model=lighter) if (lighter and k25) else k25
         if model_key in ('gas', 'fast'):
             if self._turn_has_image(contents):
                 return {'name': 'Gas 4.5 Vision', 'url': engine_url, 'key': engine_key,
@@ -3285,7 +3480,13 @@ GENERATION RULES:
                               'sea reciente o no lo sepas con certeza; haz varias busquedas concretas si hace falta (maximo 4) '
                               'y contrasta. No la uses para saludos, codigo o preguntas que ya sabes. No menciones la herramienta.')
         from conversation_context import fit_messages, CONTINUITY_DIRECTIVE
-        msgs = [{'role': 'system', 'content': system_prompt + CONTINUITY_DIRECTIVE}]
+        _suffix = engine.get('system_suffix') or ''
+        if isinstance(_suffix, dict):
+            _suffix = _suffix['es' if es else 'en']
+        msgs = [{'role': 'system', 'content': system_prompt + CONTINUITY_DIRECTIVE + _suffix}]
+        from liquid6_launch import cache_key as _l6_cache_key, first_output_deadline as _l6_deadline, FirstOutputGuard
+        _cache_key = _l6_cache_key(engine, system_prompt)
+        _deadline = _l6_deadline(engine)
         for c in contents:
             role = 'user' if c.get('role') == 'user' else 'assistant'
             texts, imgs = [], []
@@ -3321,28 +3522,70 @@ GENERATION RULES:
         reasoned = 0
         progress_at = time.monotonic()
         wrote = False
-        context_window = 1048576 if model == os.getenv('CODE_MODEL_SOLID', '') else (262144 if 'liquid' in model else 131072)
+        native_gas = engine.get('transport') == 'native_converse'
+        continuations = 0
+        continuing = False
+        answer_text = ''
+        # identity guard v1: rewrites a self-introduction as the vendor before it reaches the chat
+        from identity_guard import IdentityGuard, public_name as _id_public_name
+        _idg = IdentityGuard(_id_public_name(engine.get('name')))
+        context_window = engine.get('context_window') or (1048576 if model == os.getenv('CODE_MODEL_SOLID', '') else (262144 if 'liquid' in model else 131072))
         for rnd in range(5):
-            msgs = fit_messages(msgs, context_window - 32000 - 8000)
-            body = {'model': model, 'messages': msgs, 'max_tokens': 32000, 'stream': True,
+            continuation_call = continuing
+            continuing = False
+            _fit_budget = context_window - max(32000, engine.get('max_tokens', 0)) - 8000
+            if engine.get('transport') == 'native_converse':
+                _private_tokens = sum(len(json.dumps(m.get('_deiza_native_content') or [])) * 2 // 5 for m in msgs)
+                _fitted = fit_messages(msgs, _fit_budget - _private_tokens)
+                if _private_tokens and _fitted != msgs:
+                    raise ValueError('Signed tool continuation exceeds the context budget; start a new turn')
+                msgs = _fitted
+            else:
+                msgs = fit_messages(msgs, _fit_budget)
+            body = {'model': model, 'messages': msgs, 'max_tokens': engine.get('max_tokens', 32000), 'stream': True,
                     'stream_options': {'include_usage': True}}
             if engine.get('effort'):
                 body['reasoning_effort'] = engine['effort']
+            body.update(engine.get('extra_body') or {})
+            if _cache_key:
+                body['prompt_cache_key'] = _cache_key
             if use_web and rnd < 4:
                 body['tools'] = tools
+            if continuation_call:
+                # This is answer text after a completed length stop, never a
+                # retry or replay of a partly emitted tool call. A fresh user
+                # turn allows the visible answer to continue without editing
+                # any previous signed native tool/reasoning blocks.
+                body['reasoning_effort'] = 'low'
+                if use_web:
+                    body['tools'] = tools
+                    body['tool_choice'] = 'none'
             resp = None
             attempts = 2 if engine.get('fallback') else 3
+            _round_t0 = time.monotonic()
             for attempt in range(attempts):
                 try:
-                    resp = _rq.post(url, headers=headers, json=body, stream=True, timeout=(20, engine.get('read_timeout', 300)))
+                    if engine.get('transport') == 'native_converse':
+                        from gas55_transport import open_response
+                        resp = open_response(body, engine)
+                    else:
+                        resp = _rq.post(url, headers=headers, json=body, stream=True, timeout=(engine.get('connect_timeout', 20), engine.get('read_timeout', 300)))
                 except Exception as e:
                     logger.warning(f'{label} unreachable (attempt {attempt + 1}): {e}')
+                    if _deadline and time.monotonic() - _round_t0 >= _deadline:
+                        break
                     resp = None
                     if attempt + 1 < attempts:
                         time.sleep(1.0 + attempt)
                     continue
                 if resp.status_code == 200:
                     break
+                if getattr(resp, 'non_retryable', False):
+                    _reported = getattr(resp, 'reported_usage', None) or {}
+                    if _reported:
+                        _usage_add_openai(_reported)
+                    resp.close()
+                    raise RuntimeError('GAS 5.5 response conversion failed after generation')
                 err = resp.text[:300]
                 resp.close()
                 logger.warning(f'{label} HTTP {resp.status_code} (attempt {attempt + 1}): {err}')
@@ -3360,10 +3603,41 @@ GENERATION RULES:
                 raise RuntimeError(f'{label} unavailable')
             resp.encoding = 'utf-8'
             calls, reasoning, content = {}, '', ''
+            prefix = ''
+            prefix_pending = continuation_call
+            previous_tail = answer_text[-1024:]
+
+            def publish_text(piece, force=False):
+                nonlocal content, wrote, prefix, prefix_pending, answer_text
+                piece = (_idg.feed(piece) + _idg.flush()) if force else _idg.feed(piece)
+                if prefix_pending:
+                    prefix += piece
+                    if not force and len(prefix) < 1024:
+                        return []
+                    from gas55 import trim_gas55_continuation_overlap
+                    piece = trim_gas55_continuation_overlap(previous_tail, prefix)
+                    prefix = ''
+                    prefix_pending = False
+                if not piece:
+                    return []
+                output = []
+                if wrote and not content and not continuation_call:
+                    output.append('\n\n')
+                    answer_text += '\n\n'
+                content += piece
+                answer_text += piece
+                wrote = True
+                output.append(piece)
+                return output
+
             reasoning_field = 'reasoning_content'
             finish = None
+            stream_failure = None
+            # liquid 6 v1: no visible output in time (text or a tool call) -> close and hand over to the fallback
+            _guard = FirstOutputGuard(resp, _deadline, started=_round_t0) if (_deadline and not continuation_call) else None
             try:
-              for line in resp.iter_lines(chunk_size=1, decode_unicode=True):
+              from sse_reader import sse_lines  # sse fast read v1
+              for line in sse_lines(resp):
                   if not line or not line.startswith('data:'):
                       continue
                   raw = line[5:].strip()
@@ -3382,6 +3656,8 @@ GENERATION RULES:
                       continue
                   finish = ch.get('finish_reason') or finish
                   delta = ch.get('delta') or {}
+                  if delta.get('_deiza_thinking'):
+                      yield NUL + 'THINKING:' + ('Razonando' if es else 'Reasoning') + NUL
                   r = delta.get('reasoning_content') or delta.get('reasoning') or ''
                   if r:
                       reasoning_field = 'reasoning_content' if delta.get('reasoning_content') else 'reasoning'
@@ -3399,22 +3675,64 @@ GENERATION RULES:
                           yield NUL + 'THINKING:' + steps[-1] + NUL
                           progress_at = time.monotonic()
                   c = delta.get('content') or ''
+                  if _guard and (c or delta.get('tool_calls')):
+                      _guard.mark()
                   if c:
-                      if wrote and not content:
-                          yield '\n\n'          # text before a search and the answer after it
-                      content += c
-                      wrote = True
-                      yield c
+                      yield from publish_text(c)
                   for tc in (delta.get('tool_calls') or []):
                       slot = calls.setdefault(tc.get('index', 0), {'id': '', 'name': '', 'args': ''})
                       slot['id'] = tc.get('id') or slot['id']
                       fn = tc.get('function') or {}
                       slot['name'] = fn.get('name') or slot['name']
                       slot['args'] += fn.get('arguments') or ''
+            except Exception as exc:
+                # Flush the exact visible prefix before attempting a bounded plain-text continuation.
+                yield from publish_text('', force=True)
+                stream_failure = exc
             finally:
+                if _guard:
+                    _guard.cancel()
                 resp.close()
+            yield from publish_text('', force=True)
+            if _guard and _guard.fired and not content and not calls:
+                if engine.get('slow_cooldown'):
+                    if not hasattr(self, '_engine_cooldown'):
+                        self._engine_cooldown = {}
+                    self._engine_cooldown[cool_key] = time.time() + engine['slow_cooldown']
+                raise RuntimeError(f'{label} no first output within {_deadline:.0f}s')
+            interrupted = stream_failure is not None or finish is None
+            if interrupted:
+                if content.strip() and not calls and continuations < 2 and rnd < 4:
+                    msgs.extend([
+                        {'role': 'assistant', 'content': content},
+                        {'role': 'user', 'content': 'Continúa exactamente desde el último carácter de tu respuesta anterior. No repitas texto ni reinicies. Termina la respuesta pendiente.'},
+                    ])
+                    continuations += 1
+                    continuing = True
+                    yield NUL + 'THINKING:' + ('Recuperando la respuesta' if es else 'Recovering the answer') + NUL
+                    continue
+                if stream_failure is not None:
+                    raise stream_failure
+                raise RuntimeError(f'{label} stream interrupted before completion')
             if finish not in ('stop', 'tool_calls', 'length', 'content_filter', 'function_call'):
                 raise RuntimeError(f'{label} stream interrupted before completion')
+            if finish == 'length':
+                from gas55 import GAS55OutputLimitError
+                # Partial tool JSON is never executed or saved as signed replay
+                # state. At most two additional calls continue plain text.
+                if calls or not content.strip() or continuations >= 2 or rnd >= 4:
+                    raise GAS55OutputLimitError(f'{label} reached its bounded output limit')
+                msgs.extend([
+                    {'role': 'assistant', 'content': content},
+                    {'role': 'user', 'content': (
+                        'Continúa exactamente desde el último carácter de tu respuesta anterior. '
+                        'No repitas texto, no vuelvas a empezar ni añadas introducciones. '
+                        'Si estabas escribiendo código, continúa ese mismo código y termina la tarea.')},
+                ])
+                continuations += 1
+                continuing = True
+                yield NUL + 'THINKING:' + ('Completando la respuesta' if es else 'Completing the answer') + NUL
+                continue
             if finish in ('length', 'content_filter'):
                 raise RuntimeError(f'{label} answer incomplete (finish={finish})')
             if not calls and not content.strip():
@@ -3427,6 +3745,10 @@ GENERATION RULES:
                                         for i, c in sorted(calls.items())]}
             if reasoning:
                 assistant[reasoning_field] = reasoning
+            if engine.get('transport') == 'native_converse' and getattr(resp, 'native_content', None):
+                from gas55_continuity import pack_native_content
+                assistant['_deiza_native_content'] = pack_native_content(resp.native_content)
+                assistant['_deiza_thinking_budget'] = resp.thinking_budget
             msgs.append(assistant)
             for tcall in assistant['tool_calls']:
                 try:
@@ -3438,7 +3760,7 @@ GENERATION RULES:
                     continue
                 yield NUL + 'THINKING:' + (('Buscando en la web: ' if es else 'Searching the web: ') + q)[:160] + NUL
                 try:
-                    result, srcs = self._solid5_search(q, language)
+                    result, srcs = self._solid5_search(q, language, brief=native_gas)
                 except Exception as se:
                     logger.warning(f'Solid 5 web search failed: {se}')
                     result, srcs = 'La busqueda fallo; responde con lo que sepas y dilo.', []
@@ -3448,6 +3770,9 @@ GENERATION RULES:
                 if srcs:
                     yield NUL + 'SOURCES:' + json.dumps(sources[:8], ensure_ascii=False) + NUL
                 msgs.append({'role': 'tool', 'tool_call_id': tcall['id'], 'content': result[:12000]})
+        if native_gas:
+            from gas55 import GAS55OutputLimitError
+            raise GAS55OutputLimitError(f'{label} reached its bounded tool/continuation limit')
 
     def stream_message(self, *args, usage_sink=None, **kwargs):
         """stream_message with metering: when `usage_sink` (a dict) is given, the provider-reported
@@ -3482,10 +3807,12 @@ GENERATION RULES:
         import urllib.error
 
         model_key = model if model in self.models else 'fast'
-        if not os.getenv('CODE_API_KEY'):
+        if not os.getenv('CODE_API_KEY') and not is_gas55(model_key, variant):
             # Without the cloud engines Gas runs on flash-lite, which cannot read images
             model_key = self._auto_upgrade_for_images(model_key, files)
         model_name = self.models[model_key]
+        if variant == 'gas55' and not gas55_enabled():
+            raise ValueError('GAS 5.5 is not enabled')
         variant = variant if variant in self.variants else None
         if variant and self.variants[variant][0] == model_key:
             model_name = self.variants[variant][1]
@@ -3536,14 +3863,27 @@ GENERATION RULES:
             'ultra': ('Deiza Solid 5', 'razonamiento profundo y metodico, programacion, investigacion y arquitectura'),
         }
         tier_name, tier_desc = tier_names.get(model_key, tier_names['liquid'])
-        if variant == 'liquid45':
-            tier_name = 'Deiza Liquid 4.5'
+        if model_key in ('solid', 'ultra'):
+            tier_name = _solid_identity(variant)
+        if is_gas55(model_key, variant):
+            tier_name = 'Deiza GAS 5.5'
+            # v2 already replaces identity; v1 gets a clean functional base.
+            if not _v2:
+                system_prompt = functional_base_prompt(system_prompt)
+        from liquid6_launch import liquid_generation, liquid6_enabled
+        if model_key in ('liquid', 'pro') and liquid_generation(model_key, variant):
+            tier_name = 'Deiza Liquid ' + liquid_generation(model_key, variant)
         family = tier_name.replace('Deiza ', '').split(' ')[0]
-        system_prompt += '' if _v2 else (f'\n\n---\n**Modelo activo:** Actualmente estas ejecutandote como **{tier_name}**, '
+        _range = ('La gama actual de Deiza es: GAS 5.5, Liquid 6 (y Liquid 5.5, generacion anterior) y Solid 5.5, el modelo mas capaz de Deiza (Solid 5 sigue disponible como generacion anterior).'
+                  if liquid6_enabled() else
+                  'La gama actual de Deiza es: Gas 4.5, Liquid 5.5 (y Liquid 5.1 / 4.5, generaciones anteriores) y Solid 5.5, el modelo mas capaz de Deiza (Solid 5 sigue disponible como generacion anterior).'
+                  if solid55_enabled() else
+                  'La gama actual de Deiza es: Gas 4.5, Liquid 5.1 (y Liquid 4.5, generacion anterior) y Solid 5, el modelo mas capaz de Deiza.')
+        system_prompt += '' if (_v2 or is_gas55(model_key, variant)) else (f'\n\n---\n**Modelo activo:** Actualmente estas ejecutandote como **{tier_name}**, '
                           f'especializado en {tier_desc}. REGLA DE IDENTIDAD: eres {tier_name} (familia {family}). '
                           f'JAMAS digas que eres otro nivel o version. Cuando te pregunten que modelo eres, responde: '
                           f'"Soy {tier_name}, el nivel de {tier_desc} de la arquitectura multicapa Deiza, desarrollada por DeizaLab." '
-                          f'La gama actual de Deiza es: Gas 4.5, Liquid 5.1 (y Liquid 4.5, generacion anterior) y Solid 5, el modelo mas capaz de Deiza.')
+                          f'{_range}')
         
         if _v2:
             pass  # the tier layer of prompt v2 replaces these style blocks
@@ -3896,14 +4236,16 @@ GENERATION RULES:
                     yield _piece
                 if _engine_text:
                     return
-                logger.warning('%s returned no text; falling back to the model chain', _engine['name'])
+                logger.warning('%s returned no text; handing over to the next engine', _engine['name'])
             except Exception as _engine_err:
                 if _engine_text:
                     raise
-                logger.error('%s failed before answering; falling back to the model chain: %s', _engine['name'], _engine_err)
+                logger.error('%s failed before answering; handing over to the next engine: %s', _engine['name'], _engine_err)
             if model_key in ('gas', 'fast') and self._turn_has_image(contents):
                 model_name = self.models['liquid']   # flash-lite cannot read images
 
+        if is_gas55(model_key, variant):
+            raise RuntimeError('GAS 5.5 could not complete the answer; retry this model')
         chain = [model_name]
         if fallback:
             chain += [m for m in self.model_fallbacks.get(model_name, []) if m != model_name]

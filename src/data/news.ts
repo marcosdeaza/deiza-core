@@ -1,4 +1,5 @@
-import { liquid55Live } from '@/lib/launch';
+import { gas55Ready, gas55Live, gas55Media } from '@/lib/gas55Launch';
+import { liquid55Live, solid55Live, liquid6Live } from '@/lib/launch';
 /**
  * Deiza news timeline — product announcements shown at /noticias.
  * Newest first. `art` picks the hand-drawn illustration (see Sketch.tsx).
@@ -80,7 +81,120 @@ const LIQUID55_LIVE = {
   }
 };
 
+const SOLID55 = {
+  tag: { es: 'Modelo', en: 'Model' },
+  title: { es: 'Solid 5.5: la luna llena de Solid', en: 'Solid 5.5: the full moon of Solid' },
+  excerpt: {
+    es: 'El Solid más preciso de todos los tiempos llega hoy al chat y a Work para los planes de pago. Hiperpreciso, con un millón de tokens de contexto y visión.',
+    en: 'The most precise Solid ever arrives today in chat and Work on the paid plans. Hyper-precise, with a million-token context window and vision.',
+  },
+  body: {
+    es: [
+      'Solid 5.5 ya está disponible en el chat y en Work para los planes Friend y Signet. Es el Solid más preciso de todos los tiempos y el modelo más capaz de Deiza: pensado para los trabajos en los que no hay margen de error.',
+      'La diferencia está en el rigor. Solid 5.5 entiende el problema entero antes de responder, comprueba cada paso y contrasta con la búsqueda lo que pueda haber cambiado. Cuando algo no está verificado, lo dice. Es el modelo para programar, investigar, analizar documentos largos y resolver lo difícil a la primera.',
+      'Estrena una ventana de contexto de un millón de tokens y lee imágenes, capturas y documentos. Mantiene el hilo en conversaciones larguísimas: los requisitos de hace muchos mensajes siguen vigentes salvo que los cambies.',
+      'Solid 5 sigue disponible en Más modelos como generación anterior, para quien prefiera seguir con él. Liquid 5.5 continúa como el modelo por defecto para el día a día y está disponible en todos los planes.',
+      'Deiza Code y la API incorporan Solid 5.5 hoy. El alias de Solid se actualiza automáticamente, el identificador deiza-solid-5.5 ya está disponible y deiza-solid-5 sigue funcionando.',
+    ],
+    en: [
+      'Solid 5.5 is now available in chat and Work on the Friend and Signet plans. It is the most precise Solid ever and Deiza’s most capable model, built for work where there is no room for error.',
+      'The difference is rigour. Solid 5.5 understands the whole problem before answering, checks every step and uses search to confirm anything that may have changed. When something is not verified, it says so. It is the model for coding, research, long documents and getting the hard things right the first time.',
+      'It brings a one-million-token context window and reads images, screenshots and documents. It keeps the thread in very long conversations: requirements from many messages ago still apply unless you change them.',
+      'Solid 5 remains available in More models as the previous generation, for anyone who prefers to stay with it. Liquid 5.5 continues as the everyday default and is available on every plan.',
+      'Deiza Code and the API adopt Solid 5.5 today. The Solid alias updates automatically, the deiza-solid-5.5 identifier is available and deiza-solid-5 keeps working.',
+    ],
+  },
+};
+
+
+/** liquid 6 v1: announced on 8 Nov for Friday 13; brought forward and live since 9 Nov 2026. */
+const LIQUID6 = () => {
+  const live = liquid6Live();
+  return {
+    tag: live ? { es: 'Ya disponible', en: 'Available now' } : { es: 'Próximamente · viernes 13', en: 'Coming soon · Friday 13' },
+    title: live
+      ? { es: 'Liquid 6: más ligero, más ágil', en: 'Liquid 6: lighter, quicker' }
+      : { es: 'Liquid 6 llega el viernes 13 de noviembre', en: 'Liquid 6 arrives on Friday, November 13' },
+    excerpt: live
+      ? { es: 'El nuevo Liquid ya está en el chat y en Work, en todos los planes. Gasta menos cuota por mensaje que Liquid 5.5 y razona solo cuando hace falta.', en: 'The new Liquid is now in chat and Work on every plan. It uses less quota per message than Liquid 5.5 and reasons only when it pays off.' }
+      : { es: 'El nuevo Liquid llega al chat y a Work en todos los planes, también al gratuito. Gasta menos cuota por mensaje que Liquid 5.5 y razona solo cuando hace falta.', en: 'The new Liquid comes to chat and Work on every plan, including free. It uses less quota per message than Liquid 5.5 and reasons only when it pays off.' },
+    body: {
+      es: [
+        live
+          ? 'Liquid 6 ya está disponible en el chat y en Work, en todos los planes, también en el gratuito. Es el nuevo Liquid por defecto.'
+          : 'El viernes 13 de noviembre de 2026 a las 00:00, hora peninsular española, llega Liquid 6 al chat y a Work en todos los planes, también en el gratuito. Hasta entonces aparece anunciado en el selector de modelos y todavía no se puede elegir; Liquid 5.5 sigue siendo el modelo activo.',
+        'Liquid 6 es más eficiente: cada mensaje consume menos cuota que con Liquid 5.5, así que tu ventana de uso da para más conversación con el mismo plan.',
+        'Piensa con cabeza. En la conversación de cada día contesta directo; en matemáticas, lógica o código difícil se toma el razonamiento que haga falta. Y nunca te deja esperando: si en unos segundos no ha empezado a responder, Deiza contesta igualmente para que el chat no se quede pensando.',
+        'Entiende imágenes, capturas y documentos, busca en la web cuando el dato puede haber cambiado y usa las herramientas de Work para navegar, buscar fotos y entregar presentaciones y PDF.',
+        live
+          ? 'Liquid 5.5 sigue disponible en Más modelos como generación anterior. Liquid 5.1 se ha retirado: si lo tenías elegido, ahora usas Liquid 5.5. Liquid 6 también es ya el Liquid de Deiza Code y de la API.'
+          : 'El cambio será automático. Liquid 5.5 se queda en Más modelos como generación anterior y Liquid 5.1 se retira: quien lo tenga elegido pasará a Liquid 5.5. Deiza Code y la API siguen con su Liquid actual por ahora.',
+      ],
+      en: [
+        live
+          ? 'Liquid 6 is now available in chat and Work on every plan, including free. It is the new default Liquid.'
+          : 'Liquid 6 arrives in chat and Work on Friday, November 13, 2026 at 00:00 Europe/Madrid, on every plan including free. Until then it is announced in the model picker and cannot be selected yet; Liquid 5.5 remains the active model.',
+        'Liquid 6 is more efficient: each message uses less quota than with Liquid 5.5, so your usage window goes further on the same plan.',
+        'It thinks with judgement. In everyday conversation it answers directly; for maths, logic or hard code it takes the reasoning it needs. And it never leaves you waiting: if it has not started answering within a few seconds, Deiza answers anyway so the chat is never stuck thinking.',
+        'It understands images, screenshots and documents, searches the web when facts may have changed and uses Work’s tools to browse, find photos and deliver presentations and PDFs.',
+        live
+          ? 'Liquid 5.5 remains available in More models as the previous generation. Liquid 5.1 has been retired: if you had it selected, you now use Liquid 5.5. Liquid 6 is now also the Liquid in Deiza Code and the API.'
+          : 'The change will happen automatically. Liquid 5.5 stays in More models as the previous generation and Liquid 5.1 retires: anyone using it moves to Liquid 5.5. Deiza Code and the API keep their current Liquid for now.',
+      ],
+    },
+  };
+};
+
 export const NEWS: NewsItem[] = [
+  {
+    id: 'liquid6', date: '2026-11-08', art: 'drop' as const,
+    get upcoming() { return !liquid6Live(); },
+    get tag() { return LIQUID6().tag; },
+    get title() { return LIQUID6().title; },
+    get excerpt() { return LIQUID6().excerpt; },
+    get body() { return LIQUID6().body; },
+  },
+  {
+    id: 'solid55', date: '2026-11-07', art: 'drop' as const,
+    get upcoming() { return !solid55Live(); },
+    tag: SOLID55.tag, title: SOLID55.title, excerpt: SOLID55.excerpt, body: SOLID55.body,
+    hero: '/art/solid55-moon.webp',
+    mural: { src: '/art/solid55-moon.gif', caption: { es: 'Una luna que crece y mengua sobre la noche violeta: el Solid de siempre, con más luz.', en: 'A moon waxing and waning over a violet night: the Solid you know, with more light.' }, after: 1 },
+  },
+  ...(gas55Ready() ? [{
+    id: 'gas55', date: '2026-10-17', art: 'rose' as const,
+    get hero() { return gas55Media().poster; },
+    get upcoming() { return !gas55Live(); },
+    get tag() { return gas55Live() ? { es: 'Ya disponible', en: 'Available now' } : { es: 'Próximamente', en: 'Coming soon' }; },
+    title: { es: 'GAS 5.5. Piensa. Crea. Sigue.', en: 'GAS 5.5. Think. Create. Keep going.' },
+    get excerpt() { return gas55Live()
+      ? { es: 'GAS 5.5 ya está en el chat y en Deiza Code. Texto, imágenes y esfuerzo ajustable con la cuota de siempre.', en: 'GAS 5.5 is now in chat and Deiza Code. Text, images and adjustable effort with the same quota.' }
+      : { es: 'El 18 de octubre llega GAS 5.5 al chat y a Deiza Code. Texto, imágenes y esfuerzo ajustable con la cuota de siempre.', en: 'GAS 5.5 arrives in chat and Deiza Code on October 18. Text, images and adjustable effort with the same quota.' }; },
+    get body() { return {
+      es: [
+        gas55Live()
+          ? 'GAS 5.5 ya está disponible. Para resolver una duda, dar forma a una idea y pasar del primer borrador al código.'
+          : 'El domingo 18 de octubre de 2026 a las 17:00, hora peninsular española, llega GAS 5.5. Para resolver una duda, dar forma a una idea y pasar del primer borrador al código.',
+        'La misma generación en el chat, Deiza Code, el CLI y la API. GAS 5.5 entiende texto e imágenes y utiliza las herramientas de Deiza. Sus 200.000 tokens de contexto dan más espacio a tu proyecto: un 53 % más que Gas 4.5 en Code/API.',
+        'Por primera vez en un modelo Gas de Deiza, tú eliges el esfuerzo. Bajo es el valor predeterminado para responder sin razonamiento adicional; los niveles superiores dedican más tiempo a resolver tareas difíciles. Puedes cambiarlo en el chat, Deiza Code y el CLI, o mediante reasoning_effort en la API.',
+        'Más capacidades con la misma cuota de Gas 4.5: no suben los precios de los planes ni el multiplicador de uso de Gas. Pedir más esfuerzo puede consumir más tokens y tardar más; eliges cuándo dedicar ese margen.',
+        gas55Live()
+          ? 'Los alias de Gas ya usan GAS 5.5. Gas 4.5 queda obsoleto y sigue disponible como generación anterior en Más modelos y con su identificador fijo en la API.'
+          : 'El cambio se activa automáticamente el domingo 18 de octubre a las 17:00, hora peninsular española. Hasta entonces, GAS 5.5 aparece anunciado y todavía no se puede seleccionar. Desde el estreno, los alias de Gas usan 5.5; Gas 4.5 queda obsoleto y sigue disponible como generación anterior en Más modelos y con su identificador fijo en la API.',
+      ],
+      en: [
+        gas55Live()
+          ? 'GAS 5.5 is now available. For answering a question, shaping an idea and taking a first draft into code.'
+          : 'GAS 5.5 arrives on Sunday, October 18, 2026 at 17:00 Europe/Madrid. For answering a question, shaping an idea and taking a first draft into code.',
+        'The same generation in chat, Deiza Code, the CLI and the API. GAS 5.5 understands text and images and uses Deiza tools. Its 200,000-token context gives your project more room: 53% more than Gas 4.5 in Code/API.',
+        'For the first time in a Deiza Gas model, you choose the effort. Low is the default and answers without additional reasoning; higher levels spend more time on difficult tasks. Change it in chat, Deiza Code and the CLI, or through reasoning_effort in the API.',
+        'More capabilities with the same Gas 4.5 quota: plan prices and the Gas usage multiplier stay the same. Higher effort can use more tokens and take longer; you choose when to spend that extra room.',
+        gas55Live()
+          ? 'Gas aliases now use GAS 5.5. Gas 4.5 is deprecated and remains available as the previous generation in More models and through its pinned API identifier.'
+          : 'The change activates automatically on Sunday, October 18 at 17:00 Europe/Madrid. Until then, GAS 5.5 is announced and cannot be selected. At launch, Gas aliases use 5.5; Gas 4.5 becomes deprecated and remains available as the previous generation in More models and through its pinned API identifier.',
+      ],
+    }; },
+  } satisfies NewsItem] : []),
   {
     id: 'liquid55', date: '2026-10-09', art: 'drop',
     get upcoming() { return !liquid55Live(); },

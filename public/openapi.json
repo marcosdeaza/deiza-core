@@ -4,7 +4,7 @@
     "title": "Deiza API",
     "version": "1.0.0",
     "summary": "OpenAI-compatible chat completions with the Deiza models.",
-    "description": "Docs: https://deiza.org/docs/ (es) and https://deiza.org/docs/en/ (en). Markdown: https://deiza.org/llms-full.txt. Keys: https://deiza.org/api-keys. Usage is charged to the Deiza plan of the key owner.",
+    "description": "Docs: https://deiza.org/docs/ (es) and https://deiza.org/docs/en/ (en). Markdown: https://deiza.org/llms-full.txt. Keys: https://deiza.org/api-keys. Usage is charged to the Deiza plan of the key owner. GAS 5.5 launches October 18, 2026 at 17:00 Europe/Madrid. GET /models exposes upcoming/active/deprecated status and availability. Gas aliases follow 5.5 at launch; 4.5 remains pinned as deprecated. GAS 5.5 supports vision, tools, a 200,000-token context and adjustable reasoning_effort (low by default). Higher effort may use more tokens and time; Gas quota multipliers are unchanged.",
     "contact": {
       "name": "DeizaLab",
       "url": "https://deiza.org"
@@ -351,10 +351,13 @@
               "deiza-liquid",
               "deiza-liquid-5.5",
               "deiza-liquid-5.1",
+              "deiza-solid-5.5",
               "deiza-solid-5",
-              "deiza-gas-4.5"
+              "deiza-gas",
+              "deiza-gas-4.5",
+              "deiza-gas-5.5"
             ],
-            "description": "deiza-liquid follows the active Liquid: 5.1 until 2026-10-12T00:00:00+02:00, then 5.5 (1M context). deiza-liquid-5.1 pins the previous generation; deiza-liquid-5.5 is available from launch."
+            "description": "deiza-liquid follows the active Liquid: 5.1 until 2026-10-12T00:00:00+02:00, then 5.5 (1M context). deiza-liquid-5.1 pins the previous generation; deiza-liquid-5.5 is available from launch. deiza-gas follows Gas 4.5 until 2026-10-18T17:00:00+02:00, then GAS 5.5. deiza-gas-5.5 is unavailable before that time; deiza-gas-4.5 remains pinned and becomes deprecated at launch."
           },
           "messages": {
             "type": "array",
@@ -370,7 +373,8 @@
             "type": "integer",
             "default": 16384,
             "maximum": 32768,
-            "minimum": 256
+            "minimum": 256,
+            "description": "Model- and effort-specific combined output/reasoning limit. GAS 5.5: low up to 8192, medium up to 10240, high/ultra/max up to 16384. Consult GET /models. Defaults to the selected effort limit for GAS 5.5."
           },
           "temperature": {
             "type": "number",
@@ -383,8 +387,11 @@
             "enum": [
               "low",
               "medium",
-              "high"
-            ]
+              "high",
+              "ultra",
+              "max"
+            ],
+            "description": "GAS 5.5 defaults to low (no additional reasoning); medium allows up to 1024 reasoning tokens, high up to 4096, ultra/max up to 8192. Higher effort can consume more time and tokens. Output limits include reasoning. Gas 4.5 keeps its previous behavior. Quota multipliers do not change."
           },
           "tools": {
             "type": "array",
@@ -406,7 +413,8 @@
               {
                 "type": "object"
               }
-            ]
+            ],
+            "description": "GAS 5.5 above low effort supports auto or none only; required or a specific function name returns 400. Preserve assistant content and tool_calls when returning tool results. Effort changes within an active tool sequence apply on the next user turn."
           },
           "parallel_tool_calls": {
             "type": "boolean"
@@ -490,7 +498,8 @@
             "type": "integer"
           },
           "max_output_tokens": {
-            "type": "integer"
+            "type": "integer",
+            "description": "Maximum combined response tokens, including additional reasoning when supported; the effective limit can depend on effort."
           },
           "vision": {
             "type": "boolean"
@@ -499,13 +508,43 @@
             "type": "boolean"
           },
           "reasoning_effort": {
-            "type": "boolean"
+            "type": "boolean",
+            "description": "Whether adjustable effort is supported. True for GAS 5.5; query the live catalogue for each model."
           },
           "aliases": {
             "type": "array",
             "items": {
               "type": "string"
             }
+          },
+          "status": {
+            "type": "string",
+            "enum": [
+              "upcoming",
+              "active",
+              "deprecated"
+            ],
+            "description": "Lifecycle status. Upcoming models may be listed before they can be used."
+          },
+          "available": {
+            "type": "boolean",
+            "description": "Whether the model can currently be selected."
+          },
+          "available_at": {
+            "type": "string",
+            "format": "date-time",
+            "description": "Scheduled availability, including timezone."
+          },
+          "deprecated": {
+            "type": "boolean"
+          },
+          "replacement": {
+            "type": "string",
+            "description": "Suggested current model for a deprecated generation."
+          },
+          "default_max_output_tokens": {
+            "type": "integer",
+            "description": "Combined output limit for the model default effort, when supplied. GAS 5.5 defaults to low with 8192 tokens."
           }
         }
       },

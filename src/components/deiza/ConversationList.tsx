@@ -130,7 +130,7 @@ const ConversationList = ({
                   className={`press group relative w-full flex items-center gap-2 pl-3 pr-2 py-[7px] rounded-lg cursor-pointer select-none transition-colors ${
                     active ? 'bg-muted/70 text-foreground' : 'text-foreground/70 hover:bg-muted/40 hover:text-foreground'
                   }`}
-                  {...(isMobile && longPressHandlers ? longPressHandlers(chat) : {})}
+                  {...(longPressHandlers ? longPressHandlers(chat) : {})}
                 >
                   {/* Active indicator — a thin ink mark instead of a tinted block */}
                   {active && (

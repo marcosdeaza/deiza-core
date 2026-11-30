@@ -1,3 +1,4 @@
+import { useGas55Live } from '@/lib/gas55Launch';
 import { useLiquid55Live } from '@/lib/launch';
 import React, { useState } from 'react';
 import { motion } from 'framer-motion';
@@ -45,6 +46,7 @@ type PlatformTab = 'macos' | 'linux' | 'windows' | 'agent';
 
 export default function Download() {
   const live55 = useLiquid55Live();
+  const gasLive55 = useGas55Live();
   const navigate = useNavigate();
   // Chromebooks run Deiza Code in their Linux environment: open on that tab there.
   const [activeTab, setActiveTab] = useState<PlatformTab>(() => {
@@ -115,7 +117,7 @@ export default function Download() {
             transition={{ duration: 0.5 }}
             className="inline-flex items-center gap-2 px-3.5 py-1.5 rounded-full bg-primary/10 border border-primary/20 text-primary font-mono text-xs font-semibold uppercase tracking-wider"
           >
-            <Sparkles className="w-3.5 h-3.5" /> Solid 5 · 1M tokens de contexto
+            <Sparkles className="w-3.5 h-3.5" /> Solid 5.5 · 1M tokens de contexto
           </motion.div>
 
           <motion.h1
@@ -134,7 +136,7 @@ export default function Download() {
             className="font-body text-base sm:text-xl text-muted-foreground max-w-2xl mx-auto leading-relaxed"
           >
             El agente de programación de Deiza, en tu terminal y en la app de escritorio. Funciona con{' '}
-            <strong className="text-foreground font-semibold">Solid 5</strong>, el modelo más capaz de Deiza: un millón de tokens de contexto para
+            <strong className="text-foreground font-semibold">Solid 5.5</strong>, el modelo más capaz de Deiza: un millón de tokens de contexto para
             leer tu proyecto entero y sacar aplicaciones completas casi de una sola vez, con diffs quirúrgicos y verificación en cada paso.
           </motion.p>
 
@@ -410,19 +412,19 @@ export default function Download() {
           </div>
         </section>
 
-        {/* Model spotlight: Solid 5 */}
+        {/* Model spotlight: Solid 5.5 */}
         <section className="py-12 px-4 sm:px-6 max-w-4xl mx-auto">
           <div className="rounded-3xl p-6 sm:p-8 bg-card/80 deiza-border deiza-shadow space-y-6">
             <div className="flex flex-col sm:flex-row items-start sm:items-end justify-between gap-4 border-b border-border/40 pb-6">
               <div className="space-y-1">
                 <span className="font-mono text-xs font-semibold text-primary uppercase tracking-wider">El modelo de Deiza Code</span>
-                <h3 className="font-display text-3xl sm:text-4xl text-foreground">Solid 5</h3>
+                <h3 className="font-display text-3xl sm:text-4xl text-foreground">Solid 5.5</h3>
               </div>
               <p className="font-display text-5xl sm:text-6xl text-foreground tabular-nums leading-none">1M<span className="font-body text-sm text-muted-foreground ml-2 align-middle">tokens de contexto</span></p>
             </div>
 
             <p className="font-body text-sm sm:text-base text-muted-foreground leading-relaxed">
-              Un millón de tokens es un proyecto entero en la cabeza a la vez: el código, la documentación, los tests y la conversación. Solid 5 planifica antes de tocar nada, escribe los archivos completos, ejecuta y comprueba lo que hace, y sigue hasta que funciona. Con esa memoria, una petición bien explicada suele bastar para tener una web, un juego o una herramienta terminados de una vez.
+              Un millón de tokens es un proyecto entero en la cabeza a la vez: el código, la documentación, los tests y la conversación. Solid 5.5 planifica antes de tocar nada, escribe los archivos completos, ejecuta y comprueba lo que hace, y sigue hasta que funciona. Con esa memoria, una petición bien explicada suele bastar para tener una web, un juego o una herramienta terminados de una vez.
             </p>
 
             <div className="grid grid-cols-1 sm:grid-cols-3 gap-4 pt-2">
@@ -436,7 +438,7 @@ export default function Download() {
               </div>
               <div className="bg-background/60 rounded-2xl p-4 border border-border/40 space-y-1.5">
                 <div className="flex items-center gap-2 text-primary font-body text-xs font-semibold"><Zap className="w-4 h-4" /> Liquid y Gas cuando quieras</div>
-                <p className="font-body text-xs text-muted-foreground">Liquid {live55 ? '5.5 (1M)' : '5.1 (256K)'} para el día a día rápido y Gas 4.5 (128K) para cambios pequeños. Cambias de modelo cuando quieras.</p>
+                <p className="font-body text-xs text-muted-foreground">Liquid {live55 ? '5.5 (1M)' : '5.1 (256K)'} para el día a día rápido y {gasLive55 ? 'GAS 5.5 (200K)' : 'Gas 4.5 (128K)'} para cambios pequeños. Cambias de modelo cuando quieras.</p>
               </div>
             </div>
             <p className="font-body text-xs text-muted-foreground/70">Incluido en Friend y Signet. Solid gasta algo más de uso que Liquid, pero aprovecha la caché: las sesiones largas salen más baratas de lo que parece.</p>

@@ -8,7 +8,7 @@ import LandingSection from "@/components/deiza/LandingSection";
 import LandingFooter from "@/components/deiza/LandingFooter";
 import AmbientRose from "@/components/deiza/AmbientRose";
 
-import { Smartphone, Palette, Sparkles } from 'lucide-react';
+import { Smartphone, Palette, Sparkles, Briefcase } from 'lucide-react';
 import { motion, useInView } from 'framer-motion';
 import { usePWA } from '@/hooks/usePWA';
 import synthesisImg from "@/assets/illustration-synthesis.webp";
@@ -90,7 +90,7 @@ const Landing = () => {
           reverse
         />
 
-        {/* Deiza Design — creative editor */}
+        {/* Deiza Work — finished deliverables (was the retired Deiza Design editor) */}
         <section className="py-16 sm:py-28 px-4 sm:px-6 overflow-x-hidden">
           <div className="max-w-6xl mx-auto w-full">
             <motion.div
@@ -108,7 +108,7 @@ const Landing = () => {
               />
               <div className="relative flex justify-center">
                 <div className="w-14 h-14 rounded-2xl bg-primary/10 flex items-center justify-center">
-                  <Palette className="w-7 h-7 text-primary" />
+                  <Briefcase className="w-7 h-7 text-primary" />
                 </div>
               </div>
               <h2 className="relative font-display text-3xl sm:text-4xl md:text-5xl leading-[1.15] tracking-tight text-foreground">

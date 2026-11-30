@@ -55,6 +55,20 @@ def init_db():
         except Exception:
             db.session.rollback()
 
+    # plans v4: seat of a Team/Company plan
+    try:
+        from sqlalchemy import text
+        db.session.execute(text('ALTER TABLE user_plans ADD COLUMN team_id INTEGER'))
+        db.session.commit()
+    except Exception:
+        db.session.rollback()
+    try:
+        from sqlalchemy import text
+        db.session.execute(text('ALTER TABLE user_plans ADD COLUMN trial_used_at DATETIME'))
+        db.session.commit()
+    except Exception:
+        db.session.rollback()
+
     # Sign in with Apple (iOS app): stable Apple user id
     try:
         from sqlalchemy import text

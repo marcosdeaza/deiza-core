@@ -253,12 +253,20 @@ X-Api-Key: dz_xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
 <td>Balanced and agentic: code, tools, everyday work</td>
 </tr>
 <tr>
-<td><code>deiza-solid-5</code></td>
+<td><code>deiza-solid-5.5</code></td>
 <td>1,048,576</td>
 <td>32,768</td>
 <td>yes</td>
 <td>yes</td>
-<td>Deep reasoning, long documents, architecture, hard debugging</td>
+<td>Deiza's most precise model: deep reasoning, complete projects, long documents, architecture, hard debugging</td>
+</tr>
+<tr>
+<td><code>deiza-solid-5</code></td>
+<td>262,144</td>
+<td>32,768</td>
+<td>yes</td>
+<td>yes</td>
+<td>Previous Solid generation</td>
 </tr>
 <tr>
 <td><code>deiza-gas-4.5</code></td>
@@ -527,7 +535,7 @@ print(second.choices[0].message.content)
 <p>Errors use the OpenAI format, so SDKs raise the right exception:</p>
 <div class="code"><div class="code-h"><span>json</span><button class="copy" type="button" data-label="Copy" data-done="Copied">Copy</button></div><pre><code class="language-json">{
   &quot;error&quot;: {
-    &quot;message&quot;: &quot;The model 'gpt-9' does not exist. Use one of: deiza-liquid-5.1, deiza-solid-5, deiza-gas-4.5 (GET https://deiza.org/api/v1/models).&quot;,
+    &quot;message&quot;: &quot;The model 'gpt-9' does not exist. Use one of: deiza-liquid-5.1, deiza-solid-5.5, deiza-solid-5, deiza-gas-4.5 (GET https://deiza.org/api/v1/models).&quot;,
     &quot;type&quot;: &quot;not_found_error&quot;,
     &quot;code&quot;: &quot;model_not_found&quot;,
     &quot;param&quot;: &quot;model&quot;

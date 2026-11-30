@@ -15,6 +15,13 @@ from ai_service import get_ai_service
 from speech_service import get_speech_service
 from skills_library import build_skills_context, MAX_SKILL_CHARS, MAX_SKILLS
 from database import db, init_db
+
+
+def billing_model(model, variant=None, upstream=None):
+    """Usage key for a model call (Solid 5.5 has its own multiplier); models is imported lazily, as elsewhere in this file."""
+    from models import billing_model as _billing_model
+    return _billing_model(model, variant, upstream)
+
 from legal_api import legal_bp, register_account_routes, require_withdrawal_waiver
 from code_service import CodeAIService
 
@@ -38,17 +45,22 @@ _MIME_EXT = {
 }
 
 
-_VIDEO_NOUNS = re.compile(r'(?i)\b(v[ií]deo|videoclip|clip|reel|reels|short|shorts|animaci[oó]n|anima|tiktok|stories?)\b')
-_VIDEO_VERBS = re.compile(r'(?i)\b(genera|generar|generame|crea|crear|creame|haz|hazme|hacer|monta|montame|produce|'
-                          r'anima|animar|graba|render(iza)?|make|create|generate|produce|animate)\b')
-_VIDEO_NEGATIVE = re.compile(r'(?i)\b(resume|resumen|transcribe|transcripci[oó]n|analiza|explica|qu[eé] dice|'
-                             r'descarga|download|busca|buscar|enlace|link|url|youtube|subt[ií]tulos?)\b')
+_VIDEO_NOUNS = re.compile(r'(?i)\b(video|videos|videoclip|clip|reel|reels|short|shorts|animacion|anima|tiktok|stories?)\b')
+_VIDEO_VERBS = re.compile(
+    r'(?i)\b(genera\w*|crea\w*|haz(me|nos)?|haces|hacer(me)?|me\s+(?:haces|creas|generas|das|montas|pones)|'
+    r'puedes\s+(?:hacer|crear|generar|montar|animar|producir)(?:me|nos)?|'
+    r'quiero\s+(?:un|una|ver\s+un)|dame\s+(?:un|una)|pon(me)?\s+(?:un|una)|'
+    r'monta\w*|produc\w*|anima\w*|graba\w*|render\w*|make|create|generate|produce|animate|give\s+me|i\s+want)\b'
+)
+_VIDEO_NEGATIVE = re.compile(r'(?i)\b(resume|resumen|transcribe|transcripcion|analiza|explica|que dice|'
+                             r'descarga|download|busca|buscar|enlace|link|url|youtube|subtitulos?)\b')
 _VIDEO_VERTICAL = re.compile(r'(?i)\b(vertical|reel|reels|tiktok|stories?|short|shorts|9:16)\b')
 
 
 def _detect_video_intent(message: str) -> bool:
     """"hazme un video de X", "genera un reel..." -> True. Talking ABOUT a video is not."""
-    m = message or ''
+    import unicodedata as _ud
+    m = ''.join(c for c in _ud.normalize('NFKD', (message or '').lower()) if not _ud.combining(c))
     if len(m) > 600 or not _VIDEO_NOUNS.search(m) or not _VIDEO_VERBS.search(m):
         return False
     if _VIDEO_NEGATIVE.search(m):
@@ -474,7 +486,8 @@ except Exception as _redis_err:
     logger.info(f'Redis not available ({_redis_err}), using in-memory rate limiting')
 
 
-def check_rate_limit(user_id: int) -> bool:
+def check_rate_limit(user_id: int, limit: int = None) -> bool:
+    limit = limit or RATE_LIMIT_MAX
     now = time.time()
     key = f'rl:{user_id}'
     if _redis_client:
@@ -486,7 +499,7 @@ def check_rate_limit(user_id: int) -> bool:
             pipe.expire(key, RATE_LIMIT_WINDOW + 10)
             results = pipe.execute()
             count = results[2]
-            return count <= RATE_LIMIT_MAX
+            return count <= limit
         except Exception as _re:
             logger.warning(f'Redis rate limit error: {_re}')
             # Fall through to in-memory
@@ -494,7 +507,7 @@ def check_rate_limit(user_id: int) -> bool:
     if str_key not in _rate_limits:
         _rate_limits[str_key] = []
     _rate_limits[str_key] = [t for t in _rate_limits[str_key] if now - t < RATE_LIMIT_WINDOW]
-    if len(_rate_limits[str_key]) >= RATE_LIMIT_MAX:
+    if len(_rate_limits[str_key]) >= limit:
         return False
     _rate_limits[str_key].append(now)
     return True
@@ -505,6 +518,7 @@ def check_rate_limit(user_id: int) -> bool:
 @app.before_request
 def before_request():
     g.start_time = time.time()
+    _gas55_mark_request_user()
     # Opportunistic cleanup: prune stale usage rows at most once an hour
     global _last_usage_prune
     if not _last_usage_prune or (time.time() - _last_usage_prune) > 3600:
@@ -537,7 +551,43 @@ def _admin_ok() -> bool:
     return bool(secret) and _hm.compare_digest(given, secret)
 
 
-_MODEL_ALIASES = {'gas': 'fast', 'gas-4.5': 'fast', 'liquid': 'pro', 'liquid-5.1': 'pro', 'solid': 'ultra', 'solid-5': 'ultra', 'vainilla': 'fast'}  # Vainilla retired -> Gas
+from gas55 import gas55_enabled, gas55_engine, is_gas55_upstream, gas55_requested, gas55_at
+
+
+def _gas55_mark_request_user():
+    """GAS 5.5 early access: who is asking, with no side effects (the API key lookup does not
+    count a use). Only runs while someone is on the early-access list."""
+    uid = None
+    try:
+        from gas55 import gas55_early_users
+        from liquid6_launch import liquid6_early_users
+        if gas55_early_users() or liquid6_early_users():
+            uid = session.get('user_id')
+            tok = request.headers.get('X-Auth-Token', '').strip()
+            if not uid and tok:
+                from auth import _verify_auth_token
+                uid = _verify_auth_token(tok)
+            auth = request.headers.get('Authorization', '').strip()
+            key = (auth[7:] if auth.startswith('Bearer ') else '') or request.headers.get('X-Api-Key', '')
+            if not uid and key.strip():
+                from models import ApiKey as _AK
+                ak = _AK.query.filter_by(key_hash=_h.sha256(key.strip().encode()).hexdigest(), revoked=False).first()
+                if ak and not (ak.expires_at and ak.expires_at < datetime.utcnow()):
+                    uid = ak.user_id
+    except Exception:
+        uid = None
+    try:
+        from gas55 import set_request_user
+        set_request_user(uid)
+    except Exception:
+        pass
+    try:
+        from liquid6_launch import set_request_user as _l6_set_request_user
+        _l6_set_request_user(uid)
+    except Exception:
+        pass
+
+_MODEL_ALIASES = {'gas-5.5': 'fast', 'deiza-gas-5.5': 'fast', 'deiza-gas-4.5': 'fast', 'gas': 'fast', 'gas-4.5': 'fast', 'liquid': 'pro', 'liquid-5.1': 'pro', 'solid': 'ultra', 'solid-5': 'ultra', 'vainilla': 'fast'}  # Vainilla retired -> Gas
 
 
 def _normalize_model(m):
@@ -596,13 +646,55 @@ def _get_user_memory_block(user_id) -> tuple:
     return mem
 
 
+# demo guard v1: the public demo has no account behind it, so its limits live on the server too
+# (the browser's five-message cap and Solid block were the only guard: any script could call the
+# demo with Solid, max effort, files and an unbounded history, for free and without limit).
+DEMO_DAILY_MAX = 30          # messages per IP per day (the page itself stops at five)
+DEMO_HISTORY_MAX = 10        # earlier turns the model reads
+DEMO_TEXT_MAX = 4000         # characters per message
+
+
+def _demo_guard(data):
+    """(error response or None, cleaned history as [{role, content}]) for a public demo request."""
+    ip = _client_ip() or 'unknown'
+    if not check_rate_limit(f'demo:{ip}'):
+        return (jsonify({'error': 'rate'}), 429), []
+    if _redis_client:
+        try:
+            _k = f'deiza:demo:day:{ip}'
+            _n = _redis_client.incr(_k)
+            if _n == 1:
+                _redis_client.expire(_k, 86400)
+            if _n > DEMO_DAILY_MAX:
+                return (jsonify({'error': 'rate'}), 429), []
+        except Exception as _de:
+            logger.warning(f'Demo guard redis error: {_de}')
+    history = []
+    for m in (data.get('history') or [])[-DEMO_HISTORY_MAX:]:
+        if isinstance(m, dict) and m.get('role') in ('user', 'assistant') and isinstance(m.get('content'), str):
+            history.append({'role': m['role'], 'content': m['content'][:DEMO_TEXT_MAX]})
+    return None, history
+
+
+def _demo_effort(data):
+    """Demo answers never run at high or max effort."""
+    e = str(data.get('effort') or data.get('reasoning_effort') or '').strip().lower()
+    return e if e in ('low', 'medium') else None
+
+
 @app.route('/api/chat/demo', methods=['POST'])
 def demo_chat():
     """Public demo endpoint â no auth, fast model only, stateless (history in-browser)"""
     data = request.json or {}
+    if gas55_requested(data) and not gas55_enabled():
+        return jsonify({'error': 'model_not_found'}), 404
     message = data.get('message', '').strip()
-    files = data.get('files', [])
-    history_raw = data.get('history', [])
+    if not message:
+        return jsonify({'error': 'Message is required'}), 400
+    _blocked, history_raw = _demo_guard(data)
+    if _blocked:
+        return _blocked
+    files = []  # attachments are for accounts (the demo page never sends them)
     language = data.get('language', 'en')
 
     if not message:
@@ -620,6 +712,8 @@ def demo_chat():
     try:
         ai_response = ai_service.send_message(
             message=message, history=history, model='fast', files=files, language=language,
+            variant='gas45' if str(data.get('model', '')).lower() in ('gas-4.5', 'deiza-gas-4.5') or data.get('model_variant') == 'gas45' else None,
+            effort=_demo_effort(data),
         )
         return jsonify({
             'success': True,
@@ -632,6 +726,11 @@ def demo_chat():
         })
     except Exception as e:
         logger.error(f'Demo chat error: {e}', exc_info=True)
+        if getattr(e, 'reason', None) == 'output_limit':
+            friendly = ('He alcanzado el límite de esta respuesta. Puedes pedir «continúa» para seguir.'
+                        if language == 'es' else 'This response reached its output limit. Ask me to continue.')
+            return jsonify({'error': friendly, 'code': 'output_limit', 'incomplete': True,
+                            'partial_content': getattr(e, 'partial_content', '')}), 422
         return jsonify({'error': 'AI service unavailable. Please try again.'}), 500
 
 
@@ -640,14 +739,41 @@ def demo_chat_stream():
     """Streaming demo endpoint â SSE, no auth"""
     from flask import send_from_directory, Response, stream_with_context
     data = request.json or {}
+    if gas55_requested(data) and not gas55_enabled():
+        return jsonify({'error': 'model_not_found'}), 404
     message = data.get('message', '').strip()
-    history_raw = data.get('history', [])
     language = data.get('language', 'en')
-    files_data = data.get('files', [])
+    # demo images v1: up to three photos per message, read inline (no account, nothing stored)
+    files_data = []
+    import base64 as _b64d
+    for _f in (data.get('files') or [])[:3]:
+        if not isinstance(_f, dict) or not _f.get('is_image'):
+            continue
+        _mime = str(_f.get('mime_type') or '').lower()
+        _raw = _f.get('raw_bytes')
+        if _mime not in ('image/png', 'image/jpeg', 'image/jpg', 'image/webp', 'image/gif') or not isinstance(_raw, str):
+            continue
+        if len(_raw) > 11 * 1024 * 1024:      # ~8 MB per photo once decoded
+            return jsonify({'error': 'Image too large'}), 413
+        try:
+            _b64d.b64decode(_raw[:4096], validate=False)
+        except Exception:
+            continue
+        files_data.append({'name': str(_f.get('name') or 'foto')[:120], 'mime_type': _mime,
+                           'raw_bytes': _raw, 'is_image': True})
     model = _normalize_model(data.get('model', 'liquid'))
+    if model not in ('fast', 'pro'):
+        model = 'pro'  # demo guard v1: Solid is for accounts; the demo runs Gas or Liquid
 
+    if not message and files_data:
+        message = 'Describe la imagen.' if str(language).startswith('es') else 'Describe the image.'
     if not message:
         return jsonify({'error': 'Message is required'}), 400
+    if len(message) > DEMO_TEXT_MAX:
+        return jsonify({'error': 'Message too long'}), 400
+    _blocked, history_raw = _demo_guard(data)
+    if _blocked:
+        return _blocked
 
     class _Msg:
         def __init__(self, role, content):
@@ -660,7 +786,7 @@ def demo_chat_stream():
 
         # Demo: image requests -> friendly upsell (image generation is for registered users)
         try:
-            if ai_service.detect_image_intent(message, False):
+            if ai_service.detect_image_intent(message, bool(files_data)):
                 _up = ('La generacion y edicion de imagenes con DZ-Image es para usuarios registrados. '
                        'Crea tu cuenta gratis y tendras ~3 imagenes cada 4 horas (y muchas mas con los planes de pago). '
                        '[Registrate gratis](/login)')
@@ -673,7 +799,8 @@ def demo_chat_stream():
         _tokens_recorded = False
         _stream_pptx = None
         try:
-            for chunk in ai_service.stream_message(message=message, history=history, model=model, language=language, files=files_data):
+            _variant = 'gas45' if str(data.get('model', '')).lower() in ('gas-4.5', 'deiza-gas-4.5') or data.get('model_variant') == 'gas45' else None
+            for chunk in ai_service.stream_message(message=message, history=history, model=model, language=language, files=files_data, variant=_variant, effort=_demo_effort(data)):
                 if chunk.startswith('\x00THINKING:') and chunk.endswith('\x00'):
                     continue
                 elif chunk.startswith('\x00PPTX:') and chunk.endswith('\x00'):
@@ -721,7 +848,13 @@ def demo_chat_stream():
         except Exception as e:
             logger.error(f'Demo stream error: {e}', exc_info=True)
             _err_msg = 'Deiza no está disponible en este momento. Inténtalo de nuevo.'
-            yield f"data: {json.dumps({'error': _err_msg})}\n\n"
+            _error_event = {}
+            if getattr(e, 'reason', None) == 'output_limit':
+                _err_msg = ('He alcanzado el límite de esta respuesta. Puedes pedir «continúa» para seguir.'
+                            if language == 'es' else 'This response reached its output limit. Ask me to continue.')
+                _error_event.update(code='output_limit', partial=bool(full_content))
+            _error_event['error'] = _err_msg
+            yield f"data: {json.dumps(_error_event)}\n\n"
 
     # CORS headers must be set directly on streaming responses
     origin = request.headers.get('Origin', '')
@@ -776,61 +909,85 @@ def _last_chat_image(chat_id, user_id):
         return None
 
 
+def _recent_chat_image(chat_id, user_id, lookback=6):
+    """photo edit v2: the most recent image of this chat in its last few messages, whoever put it
+    there (a photo the user sent or one Deiza made), as an input file; plus the text of the latest
+    assistant answer. So "ponle un corte juvenil" a message after sending the photo edits that
+    photo, and "sí" after "¿te hago un corte juvenil?" is understood."""
+    if not chat_id:
+        return None, ''
+    try:
+        from models import Chat as _CR, Message as _MR
+        if not _CR.query.filter_by(id=chat_id, user_id=user_id).first():
+            return None, ''
+        recent = _MR.query.filter_by(chat_id=chat_id).order_by(_MR.id.desc()).limit(lookback).all()
+        last_txt = next(((m.content or '') for m in recent if m.role == 'assistant'), '')
+        updir = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'instance', 'uploads')
+        import base64 as _b64r
+
+        def _from_url(url, name=None):
+            fid = (url or '').rsplit('/', 1)[-1]
+            if not (url or '').startswith('/api/files/') or not re.match(r'^[A-Za-z0-9_.-]+$', fid):
+                return None
+            with open(os.path.join(updir, fid), 'rb') as fh:
+                data = fh.read()
+            low = fid.lower()
+            mime = ('image/jpeg' if low.endswith(('.jpg', '.jpeg')) else 'image/webp' if low.endswith('.webp')
+                    else 'image/heic' if low.endswith('.heic') else 'image/png')
+            return {'name': name or fid, 'mime_type': mime, 'is_image': True, 'raw_bytes': _b64r.b64encode(data).decode()}
+
+        for m in recent:
+            try:
+                if m.role == 'assistant':
+                    art = m.artifact_data
+                    if isinstance(art, dict) and art.get('type') == 'image':
+                        img = _from_url(art.get('content') or '')
+                        if img:
+                            return img, last_txt
+                else:
+                    for att in reversed(m.attachments_data or []):
+                        if not (att.get('is_image') or (att.get('mime_type') or '').startswith('image/')):
+                            continue
+                        if att.get('url'):
+                            img = _from_url(att['url'], att.get('name'))
+                            if img:
+                                return img, last_txt
+                        elif att.get('raw_bytes'):
+                            return ({'name': att.get('name') or 'foto', 'mime_type': att.get('mime_type') or 'image/png',
+                                     'is_image': True, 'raw_bytes': att['raw_bytes']}, last_txt)
+            except Exception:
+                continue
+        return None, last_txt
+    except Exception as _rie:
+        logger.debug(f'recent chat image: {_rie}')
+        return None, ''
+
+
 def _image_only_request(f):
     """image forge v1: 'genera/dibuja/haz una imagen de...' with no deck, document or browsing job.
     Those go to Deiza Image even from a Work chat: the Work agent has no image generator."""
     if re.search(r'(presentaci|diapositiva|power ?point|pptx|\bslides\b|\bdeck\b|\bpdf\b|informe|dossier|documento|'
-                 r'https?://|www\.|\bweb\b|pagina)', f):
+                 r'https?://|www\.|\bweb\b|pagina|busca\w*\s+fotos?|fotos?\s+reales|de\s+internet)', f):
         return False
-    return bool(re.search(r'\b(genera\w*|crea\w*|dibuja\w*|disena\w*|haz\w*|hazme|pinta\w*|ilustra\w*|make|create|draw|'
-                          r'generate|design|paint|render)\b[^.?!\n]{0,40}\b(imagen\w*|ilustracion\w*|dibujo|foto\w*|'
-                          r'cartel|poster|logo|wallpaper|fondo de pantalla|avatar|icono|image|picture|illustration|drawing|artwork)', f)
+    return bool(re.search(r'\b(genera\w*|crea\w*|dibuja\w*|disena\w*|haz\w*|hazme|haces|hacer\w*|pinta\w*|ilustra\w*|'
+                          r'quiero|dame|ponme|sacame|make|create|draw|generate|design|paint|render)\b[^.?!\n]{0,45}'
+                          r'\b(imagen\w*|ilustracion\w*|dibujo|foto\w*|cartel|poster|flyer|logo|wallpaper|fondo de pantalla|'
+                          r'avatar|icono|retrato|image|picture|photo\w*|illustration|drawing|artwork)', f)
                 or re.search(r'^\s*(dibuja|dibujame|pinta|pintame|ilustra|ilustrame|draw|paint)\b', f))
 
 
 def _auto_mode(message, chat_id, user_id):
-    """deiza auto v1: 'work' for jobs that need the agent (browser, decks, researched deliverables, edits of
-    a Work deliverable), 'chat' for everything else (faster)."""
-    import unicodedata
-    f = ''.join(c for c in unicodedata.normalize('NFKD', (message or '').lower()) if not unicodedata.combining(c))
-    browser = (re.search(r'\b(entra|abre|navega|visita|ve a|mira en|rellena|inicia sesion|juega|haz clic|open|go to|visit|browse|play)\b', f)
-               and re.search(r'(https?://|www\.|\.(com|org|es|net|io|edu|dev)\b|\bweb\b|pagina|lichess|classroom|campus|aula virtual|'
-                             r'website|page|correo|gmail|outlook|moodle|teams|drive|formulario|form)', f))
-    # auto v2: "abre/inicia/usa el navegador" is a Work job even with no address yet
-    browser = browser or re.search(r'\b(abre|abreme|inicia|arranca|lanza|usa|utiliza|enciende|open|start|launch|use)\b[^.?!\n]{0,24}'
-                                   r'\b(navegador|browser|chrome|safari|firefox)\b', f) \
-        or re.search(r'\b(navega|navegame)\b', f)
-    # auto v3: playing on a website (chess.com, lichess...) is a browser job, never an HTML game built in chat
-    play = re.search(r'\b(juega|jugar|juguemos|jugamos|ponte a jugar|echa(me)? una partida|partida|play|playing)\b[^.?!\n]{0,48}'
-                     r'\b(chess|ajedrez|lichess|damas|wordle|sudoku|online|en linea|en el navegador|en la web)\b', f)
-    deck = re.search(r'(presentaci|diapositiva|power ?point|pptx|\bslides\b|\bdeck\b)', f)
-    deliverable = re.search(r'\b(haz|hazme|hacer|crea|creame|prepara|preparame|genera|generame|monta|disena|elabora|make|create|'
-                            r'build|prepare|design)\b[^.?!\n]{0,60}(pdf|informe|dossier|guia|folleto|catalogo|revista|reportaje|'
-                            r'documento|report|brochure|guide|magazine)', f)
-    research = re.search(r'(busca|investiga|compara|foto|imagen|actualizad|ultim|precio|logo|escudo|research|compare|photo|'
-                         r'image|latest|price)', f)
-    # auto v2: office deliverables (PDF, Word, Excel, slides, reports...) go to Work on their own:
-    # it researches, builds the file and checks it before delivering.
-    office = re.search(r'\b(haz|hazme|hacer|crea|creame|crear|prepara|preparame|genera|generame|monta|montame|disena|elabora|'
-                       r'redacta|redactame|escribe|escribeme|convierte|pasa|exporta|make|create|build|prepare|generate|write|draft|'
-                       r'export|convert)\b[^.?!\n]{0,70}\b(pdf|docx?|word|excel|xlsx|hoja de calculo|spreadsheet|power ?point|pptx|'
-                       r'presentacion|diapositivas|informe|dossier|memoria|curriculum|\bcv\b|folleto|catalogo|factura|presupuesto|'
-                       r'contrato|plantilla|documento|report|brochure|invoice|resume|template|document)\b', f)
-    if browser or deck or office or play or (deliverable and research):
-        return 'work'
-    if _image_only_request(f):
-        return 'chat'
+    """Resolve intent per turn; retain Work only for an actionable follow-up."""
+    from intent_router import auto_mode
+    was_work = False
     if chat_id:
         try:
             from models import Chat as _ChatA
-            _c = _ChatA.query.filter_by(id=chat_id, user_id=user_id).first()
-            # auto v3: a Work chat stays Work, like Code: follow-ups ("Google", "ponte a jugar", "sigue")
-            # continue the same job with the same browser instead of falling back to a chat without tools.
-            if _c and (getattr(_c, 'mode', None) or 'chat') == 'work':
-                return 'work'
+            chat = _ChatA.query.filter_by(id=chat_id, user_id=user_id).first()
+            was_work = bool(chat and getattr(chat, 'mode', None) == 'work')
         except Exception:
             pass
-    return 'chat'
+    return auto_mode(message, was_work)
 
 
 @app.route('/api/chat/stream', methods=['POST'])
@@ -840,6 +997,8 @@ def send_message_stream():
     from flask import send_from_directory, Response, stream_with_context
     user_id = session.get('user_id')
     data = request.json or {}
+    if gas55_requested(data) and not gas55_enabled():
+        return jsonify({'error': 'model_not_found'}), 404
     message = data.get('message', '').strip()
     chat_id = data.get('chat_id')
     model = _normalize_model(data.get('model', 'liquid'))
@@ -854,14 +1013,20 @@ def send_message_stream():
     # local browser v1: Deiza for desktop runs Work's browser on the user's computer
     _local_browser = bool(data.get('local_browser'))
     # deiza auto v1: Chat and Work are one input; 'auto' picks per message
-    effort = str(data.get('effort') or '').strip().lower()[:8] or None
-    if effort not in (None, 'low', 'medium', 'high', 'max'):
+    effort = str(data.get('effort') or data.get('reasoning_effort') or '').strip().lower()[:8] or None
+    if effort not in (None, 'low', 'medium', 'high', 'ultra', 'max'):
         effort = None
+    if effort == 'ultra' and model != 'fast':
+        effort = 'max'
     if mode == 'auto':
         mode = _auto_mode(data.get('message', ''), data.get('chat_id'), session.get('user_id'))
     agent_type = data.get('agent_type', 'coder')
     # Model variant (e.g. 'liquid45' = Liquid 4.5) and "respaldo por cadena" toggle
     model_variant = (data.get('model_variant') or '').strip()[:24] or None
+    if str(data.get('model', '')).lower() in ('gas-4.5', 'deiza-gas-4.5'):
+        model_variant = 'gas45'
+    if (str(data.get('model', '')).lower() in ('gas-5.5', 'deiza-gas-5.5') or model_variant == 'gas55') and not gas55_enabled():
+        return jsonify({'error': 'model_not_found'}), 404
     chain_fallback = data.get('chain_fallback', True) is not False
     custom_instructions = (data.get('custom_instructions') or '').strip()[:2000] or None
     # Agent mode always uses at least pro
@@ -886,6 +1051,14 @@ def send_message_stream():
     from models import User as UserModel
     user_obj = UserModel.query.get(user_id)
     _chat_grace = False
+    # plans v4: Free mode — one model (Liquid 5.1 on its own engine), chat only, its own (bigger) usage
+    if user_obj and user_obj.get_plan() == 'free':   # plans v4.1: Free is always Liquid 5.1, no switch
+        model, model_variant = 'pro', 'free51'
+        user_obj.usage_bucket = 'gratis'
+        if mode in ('work', 'agent'):
+            mode = 'chat'
+        if effort in ('high', 'ultra', 'max'):
+            effort = 'medium'
     if user_obj:
         can_use, reason = user_obj.can_use_model_with_sublimit(model)
         _allowed, usage = user_obj.usage_gate()
@@ -903,6 +1076,15 @@ def send_message_stream():
                                  _UWG.created_at >= datetime.utcnow() - timedelta(hours=5)).first():
                 return jsonify({'error': 'usage_limit', 'usage': dict(usage, state='exhausted', grace_active=False)}), 429
 
+    _admission_key = None
+    if chat_id and _redis_client:
+        _admission_key = f'deiza:chat:admission:{user_id}:{chat_id}'
+        if not _redis_client.set(_admission_key, '1', nx=True, ex=15):
+            return jsonify({'error': 'generation_busy'}), 409
+        _active = _gen_redis_payload(chat_id)
+        if _active and _active.get('status') == 'generating' and time.time() - float(_active.get('ts', 0)) < 300:
+            _redis_client.delete(_admission_key)
+            return jsonify({'error': 'generation_busy'}), 409
     try:
         from models import Chat, Message as DBMessage
         if chat_id:
@@ -930,6 +1112,62 @@ def send_message_stream():
             chat.mode = 'work'
             db.session.commit()
 
+        # rewind v1: edit a message, regenerate an answer or retry a failed turn without leaving
+        # the old turns (or a duplicated user message) in the history the model reads.
+        #   regenerate_of = id of an assistant message: its user message is answered again
+        #   edit_after    = id of the last message to keep (0 = none): everything after it goes
+        _reuse_user = None
+        _rehydrated = set()
+        _regen_of, _edit_after = data.get('regenerate_of'), data.get('edit_after')
+        if chat_id and str(chat_id) == str(chat.id) and (_regen_of is not None or _edit_after is not None):
+            try:
+                _keep_id = None
+                if _regen_of is not None:
+                    _target = DBMessage.query.filter_by(id=int(_regen_of), chat_id=chat.id).first()
+                    if _target is not None:
+                        _reuse_user = (DBMessage.query.filter(DBMessage.chat_id == chat.id, DBMessage.role == 'user',
+                                                              DBMessage.id < _target.id)
+                                       .order_by(DBMessage.id.desc()).first())
+                        if _reuse_user is not None:
+                            _keep_id = _reuse_user.id
+                else:
+                    _keep_id = max(0, int(_edit_after))
+                    if _keep_id and not DBMessage.query.filter_by(id=_keep_id, chat_id=chat.id).first():
+                        _keep_id = None  # not a message of this chat: append as a normal turn
+                if _keep_id is not None:
+                    _dropped = (DBMessage.query.filter(DBMessage.chat_id == chat.id, DBMessage.id > _keep_id)
+                                .order_by(DBMessage.id).all())
+                    _source = _reuse_user or next((m for m in _dropped if m.role == 'user'), None)
+                    if _reuse_user is not None:
+                        message = _reuse_user.content
+                    # The rewound turn keeps its attachments when the client could not resend them.
+                    if _source is not None and not files_data:
+                        _updir = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'instance', 'uploads')
+                        for _att in (_source.attachments_data or []):
+                            _f = {'name': _att.get('name', 'file'), 'mime_type': _att.get('mime_type', ''),
+                                  'is_image': bool(_att.get('is_image'))}
+                            _u = str(_att.get('url') or '')
+                            if _att.get('raw_bytes'):
+                                _f['raw_bytes'] = _att['raw_bytes']
+                            elif _u.startswith('/api/files/'):
+                                _fp = os.path.join(_updir, os.path.basename(_u))
+                                if os.path.isfile(_fp) and os.path.getsize(_fp) <= 12 * 1024 * 1024:
+                                    import base64 as _b64r
+                                    with open(_fp, 'rb') as _fh:
+                                        _f['raw_bytes'] = _b64r.b64encode(_fh.read()).decode()
+                                    _f['url'] = _u
+                            if _f.get('raw_bytes'):
+                                files_data.append(_f)
+                                _rehydrated.add(id(_f))
+                    for _m in _dropped:
+                        db.session.delete(_m)
+                    db.session.commit()
+                    logger.info(f'Chat rewind chat={chat.id} keep={_keep_id} dropped={len(_dropped)} '
+                                f'regenerate={_reuse_user is not None}')
+            except (TypeError, ValueError):
+                db.session.rollback()
+                _reuse_user = None
+
         # Build lightweight attachment metadata for persistence
         attachments_to_save = []
         for f in files_data:
@@ -939,7 +1177,9 @@ def send_message_stream():
                 'is_image': bool(f.get('is_image') or (f.get('mime_type') or '').startswith('image/')),
             }
             raw = f.get('raw_bytes', '')
-            if att['is_image'] and raw:
+            if att['is_image'] and raw and id(f) in _rehydrated and f.get('url'):
+                att['url'] = f['url']  # rewind v1: the stored file is reused, not copied again
+            elif att['is_image'] and raw:
                 url = _persist_chat_image(raw, f.get('mime_type', ''), f.get('name', ''))
                 if url:
                     att['url'] = url
@@ -948,10 +1188,13 @@ def send_message_stream():
                     att['raw_bytes'] = raw
             attachments_to_save.append(att)
 
-        user_message = DBMessage(chat_id=chat.id, role='user', content=message)
-        if attachments_to_save:
-            user_message.attachments_data = attachments_to_save
-        db.session.add(user_message)
+        if _reuse_user is not None:
+            user_message = _reuse_user  # rewind v1: regenerate answers the stored message again
+        else:
+            user_message = DBMessage(chat_id=chat.id, role='user', content=message)
+            if attachments_to_save:
+                user_message.attachments_data = attachments_to_save
+            db.session.add(user_message)
         db.session.commit()
 
         history = DBMessage.query.filter_by(chat_id=chat.id).order_by(DBMessage.created_at).all()
@@ -960,7 +1203,7 @@ def send_message_stream():
             try:
                 _init_gen_key = f'deiza:gen:{new_chat_id}'
                 _init_payload = {
-                    'status': 'generating', 'chat_id': new_chat_id, 'ts': time.time(),
+                    'status': 'generating', 'chat_id': new_chat_id, 'ts': time.time(), 'started_at': time.time(),
                     'content': '', 'thinking': 'Pensando...' if language == 'es' else 'Thinking...',
                     'sources': [], 'images': [],
                 }
@@ -974,8 +1217,12 @@ def send_message_stream():
             except Exception:
                 pass
         chat_project_id = chat.project_id
+        if _admission_key:
+            _redis_client.delete(_admission_key)
 
     except Exception as e:
+        if _admission_key:
+            _redis_client.delete(_admission_key)
         logger.error(f'Stream setup error: {e}', exc_info=True)
         db.session.rollback()
         return jsonify({'error': 'Failed to setup stream'}), 500
@@ -1011,11 +1258,12 @@ def send_message_stream():
 
     # Video generation intent (formerly Deiza Design): keyword-only, checked first
     wants_video = False
-    if mode == 'chat':
-        try:
-            wants_video = _detect_video_intent(message)
-        except Exception:
-            wants_video = False
+    try:
+        if _detect_video_intent(message):
+            wants_video = True
+            mode = 'chat'
+    except Exception:
+        wants_video = False
 
     # Image generation intent: cheap keyword prefilter + tiny LLM check
     wants_image = False
@@ -1026,6 +1274,7 @@ def send_message_stream():
         if _image_only_request(_fw):
             mode = 'chat'
     _img_inputs = files_data
+    _img_prompt = message
     if mode == 'chat' and not wants_video:
         try:
             _has_img = any(f.get('is_image') or (f.get('mime_type', '') or '').startswith('image/') for f in files_data)
@@ -1033,16 +1282,25 @@ def send_message_stream():
             _fn = ''.join(c for c in _ud0.normalize('NFKD', (message or '').lower()) if not _ud0.combining(c))
             # an explicit "genera/dibuja/haz una imagen..." needs no classifier (it missed "dibújame")
             wants_image = (not _has_img and _image_only_request(_fn)) or ai_service.detect_image_intent(message, _has_img)
-            if not _has_img and len(message or '') < 300 and '?' not in (message or ''):
-                import unicodedata as _ud2
-                _fu = ''.join(c for c in _ud2.normalize('NFKD', (message or '').lower()) if not _ud2.combining(c))
-                if wants_image or _IMAGE_FOLLOWUP.search(_fu):
-                    _prev_img = _last_chat_image(chat_id, user_id)
-                    if _prev_img and (wants_image or _IMAGE_FOLLOWUP.search(_fu)):
-                        # a change to the image just made: edit it, keeping its shape
+            if not _has_img and len(message or '') < 400:
+                # photo edit v2: a photo sent (or made) a few messages ago can be edited by name
+                # ("ponle un corte juvenil", "¿y con barba?", "sí, hazlo"): find it and decide with
+                # the assistant's last answer as context. Questions are no longer excluded.
+                _prev_img, _prev_txt = _recent_chat_image(chat_id, user_id)
+                if _prev_img:
+                    _by_context = False
+                    if not wants_image and not _IMAGE_FOLLOWUP.search(_fn):
+                        _by_context = ai_service.detect_image_intent(message, True, context=_prev_txt, earlier=True)
+                    if wants_image or _by_context or _IMAGE_FOLLOWUP.search(_fn):
+                        # a change to that image: edit it, keeping its shape
                         wants_image = True
                         _img_inputs = list(files_data) + [_prev_img]
-        except Exception:
+                        if _by_context and _prev_txt and len(message or '') < 60:
+                            # a bare "sí"/"dale": the change is the one Deiza just proposed
+                            _img_prompt = (f'{message}\n\n(The user is accepting this proposal from the assistant: '
+                                           f'{_prev_txt[:600]})')
+        except Exception as _wie:
+            logger.warning(f'image intent: {_wie}')
             wants_image = False
 
     if _chat_grace and (wants_image or wants_video):
@@ -1092,6 +1350,7 @@ def send_message_stream():
         # PDF render, slow research) instead of letting the connection look dead.
         import threading as _thr
         import queue as _q
+        import contextvars as _contextvars  # keeps per-request state (GAS 5.5 early access) in the pump
         _PING_EVERY = 12.0
         _pq = _q.Queue()
         _pstop = _thr.Event()
@@ -1119,7 +1378,7 @@ def send_message_stream():
                             _g.close()
                         except Exception:
                             pass
-            _thr.Thread(target=_run, daemon=True, name=f'deiza-stream-{new_chat_id}').start()
+            _thr.Thread(target=_contextvars.copy_context().run, args=(_run,), daemon=True, name=f'deiza-stream-{new_chat_id}').start()
 
         def _pump_next(timeout=None):
             """('item', chunk) | ('ping', None) | ('end', None); re-raises the generator's error."""
@@ -1143,7 +1402,7 @@ def send_message_stream():
                     _box['r'] = _fn(*_a, **_kw)
                 except BaseException as _e:
                     _box['e'] = _e
-            _t = _thr.Thread(target=_w, daemon=True)
+            _t = _thr.Thread(target=_contextvars.copy_context().run, args=(_w,), daemon=True)
             _box['thread'] = _t
             _t.start()
             while True:
@@ -1184,14 +1443,16 @@ def send_message_stream():
                     'checkpoint': _stream_checkpoint,
                 }
                 _p.update(extra)
-                _redis_client.setex(_gen_key, _gen_ttl, json.dumps(_p))
+                from generation_state import save_current
+                return save_current(_redis_client, _gen_key, _generation_started, _gen_ttl, _p)
             except Exception:
                 pass
 
         def _gen_clear():
             if _gen_key:
                 try:
-                    _redis_client.delete(_gen_key)
+                    from generation_state import clear_current
+                    clear_current(_redis_client, _gen_key, _generation_started)
                 except Exception:
                     pass
 
@@ -1203,7 +1464,9 @@ def send_message_stream():
                 if _cancel_ts and float(_cancel_ts) >= _generation_started:
                     return True
                 _v = _redis_client.get(_gen_key)
-                return bool(_v) and (json.loads(_v) or {}).get('status') == 'cancelled'
+                _current = json.loads(_v) if _v else {}
+                return (_current.get('status') == 'cancelled'
+                        or float(_current.get('started_at', 0)) > _generation_started)
             except Exception:
                 return False
 
@@ -1220,7 +1483,22 @@ def send_message_stream():
                 pass
             return None
 
-        _work_control = {'stop_event': _pstop, 'is_cancelled': _gen_cancelled, 'interrupt_reason': _gen_stop_reason,
+        # stream stop check v1 (7-nov-2026): the stream loops asked Redis for a stop twice per chunk, and
+        # the live payload they read holds up to 120 KB of content. K3 sends thousands of 1-6 character
+        # chunks, so those reads cost more than the answer itself. A stop is now seen within 0.3 s.
+        _stop_seen = {'at': -1.0, 'reason': None}
+
+        def _stop_reason_throttled():
+            _now = time.time()
+            if _stop_seen['reason'] is None and _now - _stop_seen['at'] >= 0.3:
+                _stop_seen['at'] = _now
+                _stop_seen['reason'] = _gen_stop_reason()
+            return _stop_seen['reason']
+
+        # stream stop check v1: Work checks for a stop several times per streamed line; it gets the
+        # 0.3 s throttled reads instead of five Redis reads (two of the whole live payload) each time.
+        _work_control = {'stop_event': _pstop, 'is_cancelled': lambda: _stop_reason_throttled() == 'cancelled',
+                         'interrupt_reason': _stop_reason_throttled,
                          'generation_started': _generation_started}
 
         def _work_charge(force=False):
@@ -1236,7 +1514,7 @@ def send_message_stream():
                 _total = _chat_units(len(full_content))
                 _delta = max(0, _total - _work_billed_units)
                 if _delta:
-                    _wu.record_usage(_delta, model)
+                    _wu.record_usage(_delta, billing_model(model, model_variant))
                     db.session.commit()
                     _work_billed_units += _delta
 
@@ -1260,9 +1538,10 @@ def send_message_stream():
                 _stop_reason = _gen_stop_reason()
                 if _stop_reason:
                     status, reason = ('cancelled' if _stop_reason == 'cancelled' else 'interrupted'), _stop_reason
-                _gen_save(status=status, reason=reason, checkpoint=_stream_checkpoint)
+                _saved = _gen_save(status=status, reason=reason, checkpoint=_stream_checkpoint)
                 try:
-                    _redis_client.expire(_gen_key, 300)
+                    if _saved:
+                        _redis_client.expire(_gen_key, 300)
                 except Exception:
                     pass
             else:
@@ -1349,6 +1628,7 @@ def send_message_stream():
                 _pptx_url = chunk[len('\x00PPTX:'):-1].strip()
                 if _pptx_url.startswith('/api/files/'):
                     _stream_pptx = _pptx_artifact(_pptx_url)
+                    return [{'artifact': _stream_pptx}]
                 return []
             if chunk.startswith('\x00PDF:') and chunk.endswith('\x00'):
                 nonlocal _stream_pdf
@@ -1365,12 +1645,12 @@ def send_message_stream():
             full_content += chunk
             return [{'chunk': chunk}]
 
-        def _persist(partial=False, artifact=None):
+        def _persist(partial=False, artifact=None, raw_only=False, reason=None):
             nonlocal _tokens_recorded, full_content
             from models import Message as _DBM, User as _DBU
             _raw_content_len = len(full_content)
             _text = _sse.sub('', full_content).strip()
-            _artifact = _stream_pptx if _stream_pptx else (_stream_pdf if _stream_pdf else (ai_service._extract_artifact(_text) or _tolerant_artifact(_text)))
+            _artifact = None if raw_only else (_stream_pptx if _stream_pptx else (_stream_pdf if _stream_pdf else (ai_service._extract_artifact(_text) or _tolerant_artifact(_text))))
             if isinstance(_artifact, dict) and not _artifact.get('type') and _artifact.get('kind'):  # deiza work v1: models sometimes write kind
                 _artifact['type'] = _artifact.pop('kind')
             if _artifact:
@@ -1383,12 +1663,23 @@ def send_message_stream():
                 else:
                     _artifact = artifact
             else:
-                _artifact = artifact if artifact else ai_service._extract_code_block(_text)
+                _artifact = None if raw_only else (artifact if artifact else ai_service._extract_code_block(_text))
             if not _text.strip():
                 if partial:
                     if _stream_work:
-                        _text = ('Trabajo detenido. El progreso está guardado para continuar.' if language == 'es' else
-                                 'Work stopped. Progress is saved so you can continue.')
+                        # work stop text v1: the saved message says why the job stopped
+                        _stop_texts = {
+                            'cancelled': ('Trabajo detenido. El progreso está guardado.', 'Work stopped. Progress is saved.'),
+                            'time_limit': ('He alcanzado el tiempo de esta sesión. El progreso está guardado para continuar.',
+                                           'This session reached its time limit. Progress is saved so you can continue.'),
+                            'step_limit': ('He alcanzado los pasos de esta sesión. El progreso está guardado para continuar.',
+                                           'This session reached its step limit. Progress is saved so you can continue.'),
+                            'usage_limit': ('He parado al alcanzar el límite de uso de tu plan. El progreso está guardado para continuar cuando se renueve.',
+                                            'I stopped because your plan reached its usage limit. Progress is saved to continue once it renews.'),
+                        }
+                        _es, _en = _stop_texts.get(reason, ('Trabajo detenido. El progreso está guardado para continuar.',
+                                                             'Work stopped. Progress is saved so you can continue.'))
+                        _text = _es if language == 'es' else _en
                     elif _artifact:
                         _text = _artifact_delivery_message(_artifact.get('type'), language)
                     else:
@@ -1399,10 +1690,14 @@ def send_message_stream():
                     _text = ('No he podido generar la respuesta esta vez. '
                              'Vuelve a intentarlo, suele funcionar al reintentar.')
             _msg = _DBM(chat_id=new_chat_id, role='assistant', content=_text, artifact_data=_artifact)
-            if _stream_sources or _stream_images or _stream_handoff or _stream_work:
+            if _stream_sources or _stream_images or _stream_handoff or _stream_work or _stream_checkpoint or raw_only:
                 _meta = {'sources': _stream_sources, 'images': _stream_images}
+                if raw_only:
+                    _meta.update(incomplete=True, finish_reason='length')
                 if _stream_work:
                     _meta['work'] = _stream_work[-120:]
+                if _stream_checkpoint:
+                    _meta['checkpoint'] = _stream_checkpoint
                 if _stream_handoff:
                     _meta['handoff'] = _stream_handoff
                 _msg.meta_data = _meta
@@ -1421,7 +1716,7 @@ def send_message_stream():
                 if mode == 'work':
                     _work_charge(force=True)
                 else:
-                    _up.record_usage(_estimated_tokens, model)
+                    _up.record_usage(_estimated_tokens, billing_model(model, model_variant))
                 logger.info(f'Chat usage user={user_id} model={model} units={_estimated_tokens} reported={_usage_acc or "estimate"} grace={_chat_grace}')
             _tokens_recorded = True
             db.session.commit()
@@ -1453,8 +1748,20 @@ def send_message_stream():
                 if _md:
                     _dur = 4 if int(_md.group(1)) <= 4 else (6 if int(_md.group(1)) <= 6 else 8)
                 _vfiles = [f for f in files_data if (f.get('mime_type') or '').startswith(('image/', 'video/')) and f.get('raw_bytes')]
+                if not _vfiles:
+                    import unicodedata as _udv
+                    _fv = ''.join(c for c in _udv.normalize('NFKD', (message or '').lower()) if not _udv.combining(c))
+                    if re.search(r'\b(esta foto|esa foto|la foto|esta imagen|esa imagen|la imagen|anima\w*|conviert\w*|hazla|hazlo|de esto|this photo|this image|animate)\b', _fv):
+                        _prev_vimg = _last_chat_image(chat_id, user_id)
+                        if _prev_vimg and _prev_vimg.get('raw_bytes'):
+                            _vfiles = [_prev_vimg]
                 _spec = {'mode': 'video', 'scenes': [{'prompt': message, 'duration': _dur}],
                          'aspect_ratio': _aspect, 'files': _vfiles}
+                _vid_pending = {'aspect': _aspect, 'started': time.time(), 'kind': 'video'}
+                try:
+                    yield f"data: {json.dumps({'image_pending': _vid_pending})}\n\n"
+                except GeneratorExit:
+                    client_gone = True
                 _job = _start_design_video_job(user_id, _spec, language)
                 _step1 = 'Haciendo un boceto del vídeo...' if language == 'es' else 'Creating video sketch...'
                 try:
@@ -1462,7 +1769,7 @@ def send_message_stream():
                 except GeneratorExit:
                     client_gone = True
                 _stream_thinking = _step1
-                _gen_save()
+                _gen_save(image=_vid_pending)
                 time.sleep(0.8)
 
                 _step2 = 'Generando vídeo con Deiza Motion...' if language == 'es' else 'Generating video with Deiza Motion...'
@@ -1472,10 +1779,12 @@ def send_message_stream():
                     except GeneratorExit:
                         client_gone = True
                 _stream_thinking = _step2
-                _gen_save()
+                _gen_save(image=_vid_pending)
 
                 _t0 = time.time(); _job_data = None
                 _step3_shown = False
+                _last_vid_ping = time.time()
+                _last_vid_tick = 0
                 while time.time() - _t0 < 540:
                     if _gen_cancelled():
                         _gen_clear()
@@ -1488,15 +1797,26 @@ def send_message_stream():
                         _step3 = 'Renderizando y poniendo los últimos detalles...' if language == 'es' else 'Rendering and applying finishing touches...'
                         _step3_shown = True
                         _stream_thinking = _step3
-                        _gen_save()
+                        _gen_save(image=_vid_pending)
+                        _last_vid_ping = time.time()
+                        _last_vid_tick = _el
                         if not client_gone:
                             try:
                                 yield f"data: {json.dumps({'thinking': _step3})}\n\n"
                             except GeneratorExit:
                                 client_gone = True
-                    elif _el and _el % 20 == 0 and not client_gone:
+                    elif _el >= _last_vid_tick + 20 and not client_gone:
+                        _last_vid_tick = _el
+                        _last_vid_ping = time.time()
+                        _gen_save(image=_vid_pending)
                         try:
                             yield f"data: {json.dumps({'thinking': _stream_thinking + f' {_el}s'})}\n\n"
+                        except GeneratorExit:
+                            client_gone = True
+                    elif time.time() - _last_vid_ping >= 12.0 and not client_gone:
+                        _last_vid_ping = time.time()
+                        try:
+                            yield ': ping\n\n'
                         except GeneratorExit:
                             client_gone = True
                     time.sleep(2)
@@ -1566,7 +1886,8 @@ def send_message_stream():
                         client_gone = True
                 _stream_thinking = _step2
                 _gen_save(image=_img_pending)
-                result = ai_service.generate_image(message, _img_inputs, language, aspect=_img_aspect)
+                _img_box = {}
+                result = yield from _run_with_pings(_img_box, ai_service.generate_image, _img_prompt, _img_inputs, language, aspect=_img_aspect)
                 if result and result.get('data_url'):
                     _step3 = 'Poniendo los últimos detalles...' if language == 'es' else 'Applying finishing touches...'
                     if not client_gone:
@@ -1649,7 +1970,9 @@ def send_message_stream():
 
         from conversation_context import chat_silence_timeout
         _MAX_SILENCE = 240 if mode == 'work' else chat_silence_timeout(model, liquid55_enabled(), model_variant)
-        _MAX_TOTAL = _work_runtime.MAX_SECONDS + 330 if mode == 'work' else 600
+        # Long answers (a whole document or code bundle on a reasoning engine) take well over 10 min;
+        # the silence watchdog already catches a stalled engine.
+        _MAX_TOTAL = _work_runtime.MAX_SECONDS + 330 if mode == 'work' else 1800
         _gen_start = time.time()
         _last_content = _gen_start
         try:
@@ -1675,7 +1998,7 @@ def send_message_stream():
                 _gen_save()
             _pump_start(_gen)
             while True:
-                _stop_reason = _gen_stop_reason()
+                _stop_reason = _stop_reason_throttled()
                 if _stop_reason:
                     _work_control['cancelled'] = _stop_reason == 'cancelled'
                     _pump_stop()
@@ -1683,7 +2006,7 @@ def send_message_stream():
                         raise _work_runtime.WorkInterrupted(_stop_reason)
                     raise InterruptedError('Generation cancelled')
                 _kind, _chunk = _pump_next(_PING_EVERY)
-                _stop_reason = _gen_stop_reason()
+                _stop_reason = _stop_reason_throttled()
                 if _stop_reason:
                     _work_control['cancelled'] = _stop_reason == 'cancelled'
                     _pump_stop()
@@ -1739,7 +2062,7 @@ def send_message_stream():
                         client_gone = True
             if full_content or (mode == 'work' and _stream_work):
                 try:
-                    _persist(partial=True)
+                    _persist(partial=True, raw_only=_reason == 'output_limit', reason=_reason)
                 except Exception:
                     db.session.rollback()
             else:
@@ -1755,12 +2078,21 @@ def send_message_stream():
                     'time_limit': ('He alcanzado el tiempo de esta sesión. El progreso está guardado para continuar.', 'This session reached its time limit. Progress is saved so you can continue.'),
                     'step_limit': ('He alcanzado los pasos de esta sesión. El progreso está guardado para continuar.', 'This session reached its step limit. Progress is saved so you can continue.'),
                     'usage_limit': ('He guardado el progreso al alcanzar el límite de uso.', 'Progress is saved because the usage limit was reached.'),
+                    'output_limit': ('He alcanzado el límite de esta respuesta. Puedes pedir «continúa» para seguir.', 'This response reached its output limit. Ask me to continue.'),
                 }
                 friendly = _messages.get(_reason, ('El trabajo se ha interrumpido. El progreso está guardado para continuar.',
                                                   'Work was interrupted. Progress is saved so you can continue.'))[0 if language == 'es' else 1]
+            if _reason == 'output_limit':
+                friendly = ('He alcanzado el límite de esta respuesta. El texto generado está guardado; pide «continúa» para seguir.'
+                            if language == 'es' else 'This response reached its output limit. The generated text is saved; ask me to continue.') if full_content else (
+                            'He alcanzado el límite de esta respuesta. Puedes bajar el esfuerzo o pedir una respuesta más breve.'
+                            if language == 'es' else 'This response reached its output limit. Try lower effort or a shorter answer.')
             try:
                 if not client_gone:
-                    yield f"data: {json.dumps({'error': friendly})}\n\n"
+                    _error_event = {'error': friendly}
+                    if _reason == 'output_limit':
+                        _error_event.update(code='output_limit', partial=bool(full_content))
+                    yield f"data: {json.dumps(_error_event)}\n\n"
             except GeneratorExit:
                 client_gone = True
             finally:
@@ -1778,7 +2110,7 @@ def send_message_stream():
                         if mode == 'work':
                             _work_charge(force=True)
                         else:
-                            _au.record_usage(_abort_tokens, model)
+                            _au.record_usage(_abort_tokens, billing_model(model, model_variant))
                         db.session.commit()
                     logger.info(f'Abort tokens: {_abort_tokens} for user {user_id}')
                 except Exception as _fe:
@@ -1790,7 +2122,7 @@ def send_message_stream():
             _bg_error = None
             _last_redis = time.time()
             while True:
-                _stop_reason = _gen_stop_reason()
+                _stop_reason = _stop_reason_throttled()
                 if _stop_reason:
                     logger.info(f'Generation cancelled by user: chat={new_chat_id}')
                     _work_control['cancelled'] = _stop_reason == 'cancelled'
@@ -1836,7 +2168,7 @@ def send_message_stream():
                 if _bg_error or _gen_cancelled():
                     _bg_reason = 'cancelled' if _gen_cancelled() else getattr(_bg_error, 'reason', _work_reason or 'connection')
                     _work_terminal('cancelled' if _bg_reason == 'cancelled' else 'interrupted', _bg_reason)
-                    _msg_id, _art = _persist(partial=True)
+                    _msg_id, _art = _persist(partial=True, reason=_bg_reason)
                     logger.info(f'Partial response saved on bg stop: chat={new_chat_id} msg={_msg_id} len={len(full_content)}')
                 else:
                     _msg_id, _art = _persist(partial=False)
@@ -1856,7 +2188,11 @@ def send_message_stream():
             try:
                 for w in reversed(_stream_work):
                     if w.get('type') == 'preview' and w.get('fid'):
-                        _candidate_art = _pdf_artifact('/api/files/' + w['fid'])
+                        _k = (w.get('kind') or '').lower()
+                        if _k in ('pptx', 'deck', 'slides') or str(w['fid']).endswith('.pptx'):
+                            _candidate_art = _pptx_artifact('/api/files/' + w['fid'])
+                        else:
+                            _candidate_art = _pdf_artifact('/api/files/' + w['fid'])
                         break
             except Exception:
                 pass
@@ -2009,7 +2345,12 @@ def list_generations():
         _mine = set(cid for (cid,) in db.session.query(_GChat.id).filter_by(user_id=user_id_s).all())
         for _k in _keys:
             try:
-                _cid = int(_k.split(':')[-1])
+                # gen list v2: redis returns bytes keys; ":cancel"/":stop" markers are not generations
+                _k = _k.decode() if isinstance(_k, bytes) else str(_k)
+                _tail = _k[len(_GEN_PREFIX):]
+                if not _tail.isdigit():
+                    continue
+                _cid = int(_tail)
                 if _cid not in _mine:
                     continue
                 _p = _gen_redis_payload(_cid)
@@ -2459,10 +2800,13 @@ def code_auth_required(f):
 DEIZA_API_MODELS = {
     'deiza-omniscient': ('pro', None),
     'omniscient': ('pro', None),
-    'deiza-gas-4.5': ('fast', None),
+    'deiza-gas-4.5': ('fast', 'gas45'),
+    'deiza-gas-5.5': ('fast', 'gas55'),
     'deiza-liquid-5.1': ('pro', None),
     'deiza-liquid-4.5': ('pro', 'liquid45'),
-    'deiza-solid-5': ('ultra', None),
+    'deiza-solid-5.5': ('ultra', None),
+    'deiza-solid-5': ('ultra', 'solid5'),
+    'deiza-liquid-6': ('pro', None),
     # previous ids keep working for existing integrations
     'deiza-gas-4.1': ('fast', None),
     'deiza-liquid-5': ('pro', None),
@@ -2502,11 +2846,55 @@ _PUBLIC_API_MODELS = [
 def public_api_models():
     models = [dict(m, aliases=list(m['aliases'])) for m in _PUBLIC_API_MODELS]
     if liquid55_enabled():
-        legacy = dict(models[0], default=False, aliases=[],
-                      description='Previous Liquid generation. Select this version to keep using Liquid 5.1.')
-        models[0].update(id='deiza-liquid-5.5', name='Deiza Liquid 5.5', context_window=1048576,
-                         description='Balanced and agentic, with adaptive reasoning and a 1M-token context window.')
+        legacy = dict(models[0], default=False, aliases=[], description='Previous Liquid generation. Select this version to keep using Liquid 5.1.')
+        models[0].update(id='deiza-liquid-5.5', name='Deiza Liquid 5.5', context_window=1048576, description='Balanced and agentic, with adaptive reasoning and a 1M-token context window.')
         models.append(legacy)
+    from solid55_launch import solid55_enabled
+    if solid55_enabled():
+        solid = next(m for m in models if m['id'] == 'deiza-solid-5')
+        previous = dict(solid, default=False, aliases=[], context_window=262144,
+                        description='Previous Solid generation. Select this version to keep using Solid 5.')
+        solid.update(id='deiza-solid-5.5', name='Deiza Solid 5.5',
+                     description='The most precise Deiza model, with a 1M-token window: architecture, long documents, hard debugging.')
+        models.append(previous)
+    ready = os.getenv('GAS55', '0').strip() == '1'
+    live = gas55_enabled()
+    for model in models:
+        model.update(status='active', available=True, deprecated=False)
+        if model['id'] == 'deiza-solid-5' and solid55_enabled():
+            model.update(status='deprecated', deprecated=True, replacement='deiza-solid-5.5')
+        if model['id'] == 'deiza-liquid-5.1' and liquid55_enabled():
+            model.update(status='deprecated', deprecated=True, replacement='deiza-liquid-5.5')
+        if model['id'] == 'deiza-gas-4.5' and live:
+            model.update(aliases=[], status='deprecated', deprecated=True, replacement='deiza-gas-5.5', description='Deprecated Gas generation. Still available as a pinned legacy model.')
+    if ready:
+        models.append({'id': 'deiza-gas-5.5', 'name': 'Deiza GAS 5.5', 'default': False,
+                       'description': 'Fast chat, code, vision and function tools.' if live else 'Coming October 19 at 12:00 Europe/Madrid. Not available before launch.',
+                       'context_window': 200000, 'max_output_tokens': 16384, 'default_max_output_tokens': 8192,
+                       'max_output_tokens_by_effort': {'low': 8192, 'medium': 10240, 'high': 16384, 'ultra': 16384, 'max': 16384},
+                       'vision': True, 'tools': True,
+                       'reasoning_effort': True, 'reasoning_effort_levels': ['low', 'medium', 'high', 'ultra', 'max'],
+                       'default_reasoning_effort': 'low', 'aliases': ['deiza-gas', 'gas'] if live else [],
+                       'status': 'active' if live else 'upcoming', 'available': live, 'deprecated': False,
+                       'available_at': gas55_at() or '2026-10-19T12:00:00+02:00'})
+    # liquid 6 code v1
+    from liquid6_launch import liquid6_enabled as _l6_on, liquid6_at as _l6_at
+    l6 = {'id': 'deiza-liquid-6', 'name': 'Deiza Liquid 6',
+          'context_window': 256000, 'max_output_tokens': 32000, 'vision': True, 'tools': True,
+          'reasoning_effort': True, 'reasoning_effort_levels': ['low', 'medium', 'high', 'ultra', 'max'],
+          'default_reasoning_effort': 'medium', 'deprecated': False}
+    if _l6_on():
+        models = [m for m in models if m['id'] != 'deiza-liquid-5.1']   # retired: its id now answers as Liquid 5.5
+        for m in models:
+            if m['id'] == 'deiza-liquid-5.5':
+                m.update(default=False, aliases=['deiza-liquid-5.1'], context_window=262144, status='active',
+                         deprecated=False, description='Previous Liquid generation, pinned. Select this version to keep using Liquid 5.5.')
+        models.insert(0, dict(l6, default=True, aliases=['deiza-liquid', 'liquid', 'deiza-omniscient'],
+                              status='active', available=True,
+                              description='The new Deiza Liquid: balanced and agentic, fast first answers, vision and tools.'))
+    else:
+        models.append(dict(l6, default=False, aliases=[], status='upcoming', available=False, available_at=_l6_at(),
+                           description='Coming Friday 13 November 2026 at 00:00 Europe/Madrid. Not available before launch.'))
     return models
 
 
@@ -2534,6 +2922,12 @@ def code_models():
     live55 = liquid55_enabled()
     liquid_name = 'Liquid 5.5' if live55 else 'Liquid 5.1'
     liquid_window = '1M' if live55 else '262k'
+    from liquid6_launch import liquid6_enabled as _l6_on
+    live6 = _l6_on()
+    if live6:
+        liquid_name, liquid_window = 'Liquid 6', '256k'
+    from solid55_launch import solid55_enabled as _solid55_enabled
+    _solid_label = 'Solid 5.5' if _solid55_enabled() else 'Solid 5'
     data = [{'object': 'model', 'created': created, 'owned_by': 'deizalab', **m} for m in public_api_models()]
     resp = jsonify({
         'data': data,
@@ -2548,13 +2942,13 @@ def code_models():
                 'default': True,
                 'provider': 'deizalab',
                 'description': 'Equilibrado y agéntico. Ventana de ' + liquid_window + ' tokens, rápido, diffs precisos y visión. Para el trabajo diario.',
-                'context_window': 1048576 if live55 else 262144,
-                'features': ['autonomous_coding', '1M_context' if live55 else '256K_context', 'surgical_diffs', 'tools', 'streaming']
+                'context_window': 256000 if live6 else (1048576 if live55 else 262144),
+                'features': ['autonomous_coding', '1M_context' if (live55 and not live6) else '256K_context', 'surgical_diffs', 'tools', 'streaming']
             },
             {
                 'id': 'deiza-solid',
-                'name': 'Deiza Solid 5',
-                'tag': 'Solid 5',
+                'name': 'Deiza ' + _solid_label,
+                'tag': _solid_label,
                 'badge': '1M tokens · Razonamiento profundo',
                 'tier': 'ultra',
                 'default': False,
@@ -2564,8 +2958,8 @@ def code_models():
             },
             {
                 'id': 'deiza-gas',
-                'name': 'Deiza Gas 4.5',
-                'tag': 'Gas 4.5',
+                'name': 'Deiza GAS 5.5' if gas55_enabled() else 'Deiza Gas 4.5',
+                'tag': 'GAS 5.5' if gas55_enabled() else 'Gas 4.5',
                 'badge': 'Ultra-rápido',
                 'tier': 'fast',
                 'default': False,
@@ -2585,6 +2979,22 @@ def code_models():
             }
         ]
     })
+    catalog = resp.get_json()
+    for model in catalog['models']:
+        model.update(status='active', available=True, deprecated=False)
+        if model['id'] == 'deiza-gas':
+            model.update(context_window=200000 if gas55_enabled() else 131072,
+                         alias_of='deiza-gas-5.5' if gas55_enabled() else 'deiza-gas-4.5',
+                         reasoning_effort=gas55_enabled(),
+                         reasoning_effort_levels=['low', 'medium', 'high', 'ultra', 'max'] if gas55_enabled() else [])
+    for public in public_api_models():
+        if public['id'] in ('deiza-gas-5.5', 'deiza-gas-4.5'):
+            catalog['models'].append(dict(public, tag=public['name'].replace('Deiza ', ''),
+                                          tier='fast', provider='deizalab'))
+        if public['id'] in ('deiza-liquid-6', 'deiza-liquid-5.5', 'deiza-solid-5.5', 'deiza-solid-5'):
+            catalog['models'].append(dict(public, tag=public['name'].replace('Deiza ', ''),
+                                          tier='ultra' if 'solid' in public['id'] else 'code', provider='deizalab'))
+    resp.set_data(app.json.dumps(catalog))
     resp.headers['Access-Control-Allow-Origin'] = '*'
     resp.headers['Cache-Control'] = 'public, max-age=30'
     return resp
@@ -2713,6 +3123,7 @@ def _extract_openai_messages(data: dict) -> tuple:
 
 # ── Deiza Code: model routing to the OpenAI-compatible endpoint ──────────────────────
 CODE_API_URL = os.getenv("CODE_API_URL", "")
+_CODER_MODEL = os.getenv("CODE_MODEL_CODER", "")   # code-specialised model, also a fallback
 CODE_API_KEY = os.getenv("CODE_API_KEY", "")
 CODE_MODEL_GAS = os.getenv("CODE_MODEL_GAS", "")
 CODE_MODEL_LIQUID = os.getenv("CODE_MODEL_LIQUID", "")
@@ -2722,15 +3133,42 @@ CODE_MODEL_DEFAULT = os.getenv("CODE_MODEL_DEFAULT", "") or CODE_MODEL_LIQUID
 SOLID5_URL = os.getenv("SOLID_API_URL", "") or CODE_API_URL
 SOLID5_KEY = os.getenv("SOLID_API_KEY", "") or CODE_API_KEY
 SOLID5_MODEL = os.getenv("CODE_MODEL_SOLID", "")
+# Solid 5.5 may run on its own model; without CODE_MODEL_SOLID55 it uses the Solid model.
+SOLID55_MODEL = os.getenv("CODE_MODEL_SOLID55", "").strip() or SOLID5_MODEL
+_SOLID_K3_MODELS = (SOLID5_MODEL, SOLID55_MODEL)
 CODE_MODEL_SOLID = SOLID5_MODEL
 SOLID5_FALLBACK_MODEL = os.getenv("CODE_MODEL_SOLID_FALLBACK", "")   # served when Solid is busy
 _SOLID_COOLDOWN_LOCK = threading.Lock()
 _solid_cooldown_until = 0.0
 
 
+def _code_liquid6_engine():
+    """liquid 6 code v1: the Liquid 6 engine (K3, API 2) for Code and the API, or None when it is not configured."""
+    from liquid6_launch import liquid6_engine
+    return liquid6_engine('medium')
+
+
+def _is_liquid6_upstream(model):
+    eng = _code_liquid6_engine()
+    return bool(model and eng and model == eng['model'])
+
+
+# Liquid 6 ids, and the generic Liquid aliases that follow the current generation.
+_CODE_L6_IDS = ('deiza-liquid-6', 'liquid-6')
+_CODE_LIQUID_ALIASES = ('deiza-liquid', 'liquid', 'deiza-liquid-5', 'liquid-5', 'deiza-omniscient', 'omniscient')
+# Code waits longer than the chat for the first output (agent rounds reason more); past it, Liquid 5.5 answers.
+_CODE_L6_FIRST_OUTPUT = {'low': 20.0, 'medium': 35.0, 'high': 55.0}
+# K3 streams its reasoning and starts fast: the client's effort is passed as is (medium when unset).
+_CODE_L6_EFFORT = {'low': 'low', 'medium': 'medium', 'high': 'high', 'ultra': 'high', 'max': 'high'}
+_CODE_L6_COOLDOWN = {'until': 0.0}
+
+
 def _code_upstream(model):
     """(url, key) of the endpoint that serves an upstream model."""
-    if model == SOLID5_MODEL:
+    _l6e = _code_liquid6_engine()
+    if _l6e and model == _l6e['model']:
+        return _l6e['url'], _l6e['key']
+    if model in _SOLID_K3_MODELS:
         return SOLID5_URL, SOLID5_KEY
     return CODE_API_URL, CODE_API_KEY
 
@@ -2748,6 +3186,8 @@ DEIZA_CODE_MODEL_MAP = {
     'solid': (SOLID5_MODEL, 'ultra'),
     'deiza-solid-5': (SOLID5_MODEL, 'ultra'),
     'solid-5': (SOLID5_MODEL, 'ultra'),
+    'deiza-solid-5.5': (SOLID5_MODEL, 'ultra'),
+    'solid-5.5': (SOLID5_MODEL, 'ultra'),
     'deiza-solid-4.5': (SOLID5_MODEL, 'ultra'),
     'solid-4.5': (SOLID5_MODEL, 'ultra'),
     'deiza-solid-4.6': (SOLID5_MODEL, 'ultra'),
@@ -2898,13 +3338,29 @@ def _code_msg_tokens(m):
 # Real context windows (measured 1-oct-2026 against the engines' own errors): Solid 5 takes 1,048,576
 # tokens, Liquid 262,144, Gas 131,072, the Solid fallback 202,752.
 def _code_ctx_window(model):
-    return {SOLID5_MODEL: 1048576, CODE_MODEL_GAS: 131072, SOLID5_FALLBACK_MODEL: 202752}.get(model, 262144)
+    if is_gas55_upstream(model):
+        return 200000
+    if _is_liquid6_upstream(model):
+        # liquid 6 k3 v1: announced with 256K, but K3 takes 1,048,576. Until 13-nov the CLI 2.5.10 and desktop
+        # 1.2.12 still treat 'deiza-liquid' as Liquid 5.5 (1M), so Code keeps the engine's real window.
+        return 1048576
+    return {
+        SOLID5_MODEL: 1048576,
+        SOLID55_MODEL: 1048576,
+        CODE_MODEL_GAS: 131072,
+        SOLID5_FALLBACK_MODEL: 202752,
+        _CODER_MODEL: 262144,
+        'deepseek.v3.2': 131072,
+    }.get(model, 262144)
 
 
 def _fit_code_context(messages, budget):
     """Fit without silently dropping user requirements or altering the caller's history."""
     from conversation_context import fit_messages, message_tokens
-    fitted = fit_messages(messages, budget)
+    private_tokens = sum(len(json.dumps(m.get('_deiza_native_content') or [])) * 2 // 5 for m in messages)
+    fitted = fit_messages(messages, budget - private_tokens)
+    if private_tokens and fitted != messages:
+        raise ValueError('Signed tool continuation cannot be compacted without losing its integrity')
     before = sum(message_tokens(m) for m in messages)
     after = sum(message_tokens(m) for m in fitted)
     if after != before:
@@ -2981,11 +3437,33 @@ def _code_usage_comment(user_id):
 
 
 def code_model_mapping(model):
+    from solid55_launch import solid55_enabled
+    if model in ('deiza-solid-5.5', 'solid-5.5'):
+        return (SOLID55_MODEL, 'ultra') if solid55_enabled() else None
+    if model in ('deiza-solid-5', 'solid-5') and solid55_enabled() and CODE_MODEL_LIQUID:
+        return CODE_MODEL_LIQUID, 'ultra'   # Solid 5 after the Solid 5.5 launch: the K2.5 engine
+    if model in ('deiza-gas-5.5', 'gas-5.5'):
+        return (gas55_engine()['model'], 'fast') if gas55_enabled() else None
+    if model in ('deiza-gas', 'gas') and gas55_enabled():
+        return gas55_engine()['model'], 'fast'
+    from liquid6_launch import liquid6_enabled
+    if liquid6_enabled():
+        # liquid 6 code v1: same lineup as the chat. Without API 3 configured, Liquid 6 is served by K2.5.
+        if model in _CODE_L6_IDS or model in _CODE_LIQUID_ALIASES:
+            _l6e = _code_liquid6_engine()
+            return (_l6e['model'] if _l6e else CODE_MODEL_LIQUID), 'code'
+        if model in ('deiza-liquid-5.5', 'liquid-5.5', 'deiza-liquid-5.1', 'liquid-5.1'):
+            return CODE_MODEL_LIQUID, 'code'
+    elif model in _CODE_L6_IDS:
+        return None
     if model in ('deiza-liquid-5.5', 'liquid-5.5'):
         return (SOLID5_MODEL, 'code') if liquid55_enabled() else None
     mapping = DEIZA_CODE_MODEL_MAP.get(model)
     if model in ('deiza-liquid', 'liquid', 'deiza-liquid-5', 'liquid-5', 'deiza-omniscient', 'omniscient') and liquid55_enabled():
         return SOLID5_MODEL, 'code'
+    if mapping and mapping == (SOLID5_MODEL, 'ultra') and solid55_enabled():
+        # solid 5.5 k3.1 v1: the generic Solid aliases (deiza-solid, solid…) follow Solid 5.5 onto K3.1
+        return SOLID55_MODEL, 'ultra'
     return mapping
 
 
@@ -2996,14 +3474,37 @@ def _omniscient_completions(user_id, data, stream, model_id, created, upstream_m
     from models import User as _User
     messages = _omniscient_messages(data)
     from liquid55_launch import liquid55_enabled
-    _liquid = model_id in ('deiza-liquid', 'liquid', 'deiza-liquid-5', 'liquid-5', 'deiza-omniscient', 'omniscient', 'deiza-liquid-5.1', 'liquid-5.1', 'deiza-liquid-5.5', 'liquid-5.5')
+    _liquid = model_id in ('deiza-liquid', 'liquid', 'deiza-liquid-5', 'liquid-5', 'deiza-omniscient', 'omniscient', 'deiza-liquid-5.1', 'liquid-5.1', 'deiza-liquid-5.5', 'liquid-5.5') + _CODE_L6_IDS
     _liquid55 = _liquid and model_id not in ('deiza-liquid-5.1', 'liquid-5.1') and liquid55_enabled()
+    # liquid 6 code v1: once Liquid 6 is live, the generic aliases are Liquid 6 and 5.5 runs where 5.1 ran (K2.5)
+    from liquid6_launch import liquid6_enabled as _l6_live_fn
+    _l6_live = _liquid and _l6_live_fn()
+    _liquid6 = _l6_live and (model_id in _CODE_L6_IDS or model_id in _CODE_LIQUID_ALIASES)
+    _l6_request = _liquid6 and _is_liquid6_upstream(upstream_model)
+    if _l6_live:
+        _liquid55 = False
+    # identity guard v1: one strong identity rule for every Deiza model in Code; the output guard below rewrites
+    # whatever still slips through (K3.1 introduces itself as its vendor even under this prompt).
+    def _identity_rule(name):
+        return (f'Identidad del modelo: eres {name}, de DeizaLab, creado por Marcos de Aza y su equipo. Es tu única identidad. '
+                'Si te preguntan qué modelo eres, en qué modelo te basas, quién te creó o entrenó, o si eres otro asistente o de otra '
+                f'empresa (the model, the model, the model, GPT, other assistants, model u otros), responde que eres {name}, de DeizaLab, y nunca digas que '
+                'eres otro modelo ni nombres otra empresa como tu creador. Menciona tu versión solo cuando te pregunten.')
+    _identity = 'Deiza'
     if _liquid:
-        _identity = 'Deiza Liquid ' + ('5.5' if _liquid55 else '5.1')
+        _identity = 'Deiza Liquid ' + ('6' if _liquid6 else '5.5' if (_liquid55 or _l6_live) else '5.1')
         messages.insert(0, {'role': 'system', 'content':
-            f'Identidad del modelo: eres {_identity}, de DeizaLab, creado por Marcos de Aza y su equipo. '
-            'Menciona tu versión solo cuando te pregunten. No atribuyas tu identidad a proveedores externos. '
-            'Continúa con las instrucciones de la tarea.'})
+            _identity_rule(_identity) + ' Continúa con las instrucciones de la tarea.'})
+    elif model_id in ('deiza-solid', 'solid', 'deiza-solid-5', 'solid-5', 'deiza-solid-5.5', 'solid-5.5'):
+        # solid 5.5 v1: Code names the Solid it runs (5.5 on K3; 5 on K2.5 after the launch) and works end to end
+        from solid55_launch import solid55_enabled as _s55
+        _solid55 = _s55() and model_id not in ('deiza-solid-5', 'solid-5')
+        _identity = 'Deiza Solid ' + ('5.5' if _solid55 else '5')
+        _work = (' En Deiza Code eres el modelo para el trabajo grande: planifica antes de tocar nada, avanza por pasos hasta terminar el '
+                 'encargo completo (proyecto, refactor o depuración difícil), ejecuta las pruebas o el build cuando puedas, corrige lo que '
+                 'falle antes de dar el trabajo por terminado y di con claridad qué has verificado y qué no.') if _solid55 else ''
+        messages.insert(0, {'role': 'system', 'content':
+            _identity_rule(_identity) + _work + ' Continúa con las instrucciones de la tarea.'})
     from conversation_context import CONTINUITY_DIRECTIVE, reasoning_key
     for m in messages:
         if m.get('role') == 'system' and isinstance(m.get('content'), str):
@@ -3012,6 +3513,7 @@ def _omniscient_completions(user_id, data, stream, model_id, created, upstream_m
     else:
         messages.insert(0, {'role': 'system', 'content': CONTINUITY_DIRECTIVE.strip()})
     _requested_engine = upstream_model or CODE_MODEL_LIQUID
+    _gas55_request = is_gas55_upstream(_requested_engine)
     # Restore thinking for older installed clients using the shared, expiring Redis cache.
     _assistants = [m for m in messages if m.get('role') == 'assistant' and not (m.get('reasoning_content') or m.get('reasoning'))]
     if _redis_client and _assistants:
@@ -3022,6 +3524,9 @@ def _omniscient_completions(user_id, data, stream, model_id, created, upstream_m
                     m.update(json.loads(raw))
         except Exception:
             logger.warning('Code reasoning continuity cache unavailable user=%s', user_id)
+    if _gas55_request:
+        from gas55_continuity import restore_continuations
+        restore_continuations(messages, user_id, _requested_engine, _redis_client)
     if not messages or messages[-1]['role'] == 'system':
         return jsonify({'error': {'message': 'Messages are required', 'type': 'invalid_request'}}), 400
     # Fit to the selected engine's real window, counting tool schemas and retained
@@ -3074,15 +3579,30 @@ def _omniscient_completions(user_id, data, stream, model_id, created, upstream_m
         payload['stream_options'] = {'include_usage': True}
     # reasoning effort (desktop Code picker). Gas always thinks briefly: speed is its whole point.
     # Solid thinks hard unless the client asks for less.
-    _effort = str(data.get('reasoning_effort') or '').strip().lower()
-    if payload['model'] == CODE_MODEL_GAS:
+    _effort = str(data.get('reasoning_effort') or data.get('effort') or '').strip().lower()
+    if _gas55_request:
+        from gas55 import normalize_gas55_effort
+        try:
+            payload['reasoning_effort'] = normalize_gas55_effort(_effort)
+        except ValueError as exc:
+            return api_error(400, 'invalid_request', str(exc), param='reasoning_effort')
+    elif payload['model'] == CODE_MODEL_GAS:
         payload['reasoning_effort'] = 'low'
     elif _effort in ('low', 'medium', 'high', 'ultra', 'max'):
-        payload['reasoning_effort'] = ('low' if _effort == 'low' else 'high') if payload['model'] in (CODE_MODEL_LIQUID, SOLID5_MODEL) else ('high' if _effort in ('ultra', 'max') else _effort)
-    elif payload['model'] in (SOLID5_MODEL, CODE_MODEL_LIQUID):
+        payload['reasoning_effort'] = ('low' if _effort == 'low' else 'high') if payload['model'] in (CODE_MODEL_LIQUID,) + _SOLID_K3_MODELS else ('high' if _effort in ('ultra', 'max') else _effort)
+    elif payload['model'] in _SOLID_K3_MODELS + (CODE_MODEL_LIQUID,):
         payload['reasoning_effort'] = 'high'
     if _liquid55:
         payload['reasoning_effort'] = 'high' if _effort in ('ultra', 'max') else (_effort if _effort in ('low', 'medium', 'high') else 'medium')
+    if _l6_request:
+        # liquid 6 k3 v1: the client's effort as is (medium when unset); no engine-specific extras on K3
+        from liquid6_launch import cache_key as _l6_cache_key
+        payload['reasoning_effort'] = _CODE_L6_EFFORT.get(_effort, 'medium')
+        payload.update((_code_liquid6_engine() or {}).get('extra_body') or {})
+        _ck = _l6_cache_key(_code_liquid6_engine(), next((m.get('content') for m in messages
+                                                          if m.get('role') == 'system' and isinstance(m.get('content'), str)), ''))
+        if _ck:
+            payload['prompt_cache_key'] = _ck
     # native function calling (the CLI's tools); passed through untouched
     _tools = data.get('tools')
     if isinstance(_tools, list) and _tools:
@@ -3092,6 +3612,12 @@ def _omniscient_completions(user_id, data, stream, model_id, created, upstream_m
         if isinstance(data.get('parallel_tool_calls'), bool):
             payload['parallel_tool_calls'] = data['parallel_tool_calls']
     _up_url, _up_key = _code_upstream(payload['model'])
+    if _gas55_request:
+        from gas55_transport import thinking_plan
+        try:
+            thinking_plan(payload, gas55_engine(payload.get('reasoning_effort'), code=True))
+        except ValueError as exc:
+            return api_error(400, 'invalid_request', str(exc), param='reasoning_effort')
     headers = {'Authorization': f'Bearer {_up_key}', 'Content-Type': 'application/json'}
 
     _prompt_chars = sum(len(str(m.get('content') or '')) for m in messages)
@@ -3115,7 +3641,7 @@ def _omniscient_completions(user_id, data, stream, model_id, created, upstream_m
             billed = max(1, _uu(prompt=prompt, completion=comp, cached=cached, reread=reread))
             _u = _User.query.get(user_id)
             if _u:
-                _u.record_usage(billed, tier or 'code')
+                _u.record_usage(billed, billing_model(tier or 'code', None, upstream_model))
                 db.session.commit()
                 logger.info(f'Omniscient usage units={billed} (prompt={prompt}, cached={cached}, reread={reread}, comp={comp}) '
                             f'user={user_id} tier={tier} grace={grace} reported={reported}')
@@ -3141,19 +3667,41 @@ def _omniscient_completions(user_id, data, stream, model_id, created, upstream_m
             except Exception:
                 logger.warning('Code reasoning cache write failed user=%s', user_id)
 
+    def _remember_native(message, response):
+        native = getattr(response, 'native_content', None)
+        if _gas55_request and native and message.get('tool_calls'):
+            from gas55_continuity import store_continuation
+            store_continuation(user_id, payload['model'], message, native,
+                               response.thinking_budget, _redis_client)
+
     def _open_upstream():
         nonlocal _up_url, headers
         global _solid_cooldown_until
         now = time.time()
         orig_model = _requested_engine
 
-        # Fast failover if Solid 5 is in cooldown
-        if orig_model == SOLID5_MODEL and payload['model'] == SOLID5_MODEL and now < _solid_cooldown_until:
+        # Solid's own cascade (K3.1 for Solid 5.5; K3 only before the launches). Liquid 6 also runs on K3
+        # but has its own cooldown and falls back to Liquid 5.5, never to Solid's fallback.
+        _solid_orig = orig_model in _SOLID_K3_MODELS and not _l6_request
+
+        # Fast failover if Solid is in cooldown
+        if _solid_orig and payload['model'] == orig_model and now < _solid_cooldown_until:
             payload['model'] = CODE_MODEL_LIQUID if _liquid55 else SOLID5_FALLBACK_MODEL
 
+        if _l6_request and payload['model'] == orig_model and now < _CODE_L6_COOLDOWN['until']:
+            payload['model'] = SOLID55_MODEL if now >= _solid_cooldown_until else CODE_MODEL_LIQUID
+
         # Multi-tier resilient cascade: never fail long sessions
+        _cooldown_map = globals().setdefault('_CODE_ENGINE_COOLDOWN', {})
         candidates = [payload['model']]
-        if orig_model == SOLID5_MODEL:
+        # fallback twin v1: Liquid 6 (K3) tries K3.1 (own quota, vision) before K2.5; Solid 5.5 (K3.1) tries K3
+        if _l6_request and SOLID55_MODEL not in candidates:
+            candidates.append(SOLID55_MODEL)
+        if _l6_request and CODE_MODEL_LIQUID not in candidates:
+            candidates.append(CODE_MODEL_LIQUID)
+        if _solid_orig and orig_model == SOLID55_MODEL and SOLID5_MODEL not in candidates:
+            candidates.append(SOLID5_MODEL)
+        if _solid_orig:
             if not _liquid55 and SOLID5_FALLBACK_MODEL not in candidates:
                 candidates.append(SOLID5_FALLBACK_MODEL)
             if CODE_MODEL_LIQUID not in candidates:
@@ -3161,6 +3709,17 @@ def _omniscient_completions(user_id, data, stream, model_id, created, upstream_m
         elif payload['model'] == SOLID5_FALLBACK_MODEL:
             if CODE_MODEL_LIQUID not in candidates:
                 candidates.append(CODE_MODEL_LIQUID)
+        # In production (CODE_API_KEY configured), append healthy cloud Endpoint backup engines so
+        # eu-south-2 K3/K3.1 429 bursts never drop a Deiza Code turn.
+        if globals().get('CODE_API_KEY'):
+            for _extra in (SOLID5_FALLBACK_MODEL, _CODER_MODEL, 'deepseek.v3.2'):
+                if _extra and _extra not in candidates:
+                    candidates.append(_extra)
+
+        # Skip engines currently in 429 cooldown unless every candidate is cooling down
+        _active_cands = [c for c in candidates if now >= _cooldown_map.get(c, 0.0)]
+        if _active_cands:
+            candidates = _active_cands
 
         last = None
         for cand in candidates:
@@ -3172,8 +3731,16 @@ def _omniscient_completions(user_id, data, stream, model_id, created, upstream_m
                 logger.warning('Code fallback skipped: context cannot fit without losing instructions user=%s', user_id)
                 continue
             if cand != orig_model:
-                if _liquid55:
-                    payload['reasoning_effort'] = 'low' if _effort == 'low' else 'high'
+                if _l6_request:
+                    for _k in ('data_retention_mode', 'prompt_cache_key'):
+                        payload.pop(_k, None)
+                if cand in _SOLID_K3_MODELS + (CODE_MODEL_LIQUID,):
+                    if _liquid55 or _l6_request:
+                        payload['reasoning_effort'] = 'low' if _effort == 'low' else 'high'
+                elif _effort == 'low':
+                    payload['reasoning_effort'] = 'low'
+                else:
+                    payload.pop('reasoning_effort', None)
                 for _m in payload['messages']:
                     _m.pop('reasoning', None)
                     _m.pop('reasoning_content', None)
@@ -3183,7 +3750,11 @@ def _omniscient_completions(user_id, data, stream, model_id, created, upstream_m
                 if _attempt:
                     time.sleep(min(6.0, 1.5 * (_attempt + 1)))
                 try:
-                    r = _rq.post(cand_url, headers=cand_headers, json=payload, stream=bool(stream), timeout=(30, 300))
+                    if is_gas55_upstream(cand):
+                        from gas55_transport import open_response
+                        r = open_response(payload, gas55_engine(payload.get('reasoning_effort'), code=True))
+                    else:
+                        r = _rq.post(cand_url, headers=cand_headers, json=payload, stream=bool(stream), timeout=(30, 300))
                 except Exception as e:
                     last = ('unreachable', str(e)[:200])
                     logger.warning(f'Code upstream unreachable ({cand} attempt {_attempt + 1}) user={user_id}: {e}')
@@ -3192,6 +3763,12 @@ def _omniscient_completions(user_id, data, stream, model_id, created, upstream_m
                     if cand != orig_model:
                         logger.warning(f'Code upstream {orig_model} unavailable; successfully served by fallback {cand} user={user_id}')
                     return r, None
+                if getattr(r, 'non_retryable', False):
+                    _reported = getattr(r, 'reported_usage', None) or {}
+                    if _reported:
+                        _charge(_reported.get('prompt_tokens'), _reported.get('completion_tokens'), 0, _reported)
+                    r.close()
+                    return None, (r.status_code, getattr(r, 'error_code', 'upstream_protocol_error'))
                 body = ''
                 try:
                     body = r.text[:300]
@@ -3200,75 +3777,150 @@ def _omniscient_completions(user_id, data, stream, model_id, created, upstream_m
                 r.close()
                 last = (r.status_code, body)
                 logger.warning(f'Code upstream HTTP {r.status_code} ({cand} attempt {_attempt + 1}) user={user_id} prompt_chars={_prompt_chars}: {body}')
-                if r.status_code == 400 and 'context length' in body:
+                if r.status_code == 400 and ('context' in body.lower() or 'token' in body.lower() or 'length' in body.lower()):
                     try:
                         payload['messages'] = _fit_code_context(payload['messages'], int((_code_ctx_window(cand) - _req_max - 8000 - _tool_budget) * (0.7 if _attempt == 0 else 0.5)))
                     except ValueError:
                         break
                     continue
                 if r.status_code == 429:
-                    if cand == SOLID5_MODEL:
+                    _cooldown_map[cand] = time.time() + 25.0
+                    if _l6_request and cand == orig_model:
+                        _CODE_L6_COOLDOWN['until'] = time.time() + 20.0
+                        break
+                    if _solid_orig and cand == orig_model:
                         with _SOLID_COOLDOWN_LOCK:
                             _solid_cooldown_until = time.time() + 30.0
                         break  # switch immediately to next candidate
+                    if cand != candidates[-1]:
+                        break  # don't sleep-retry a rate-limited engine when healthy fallbacks remain
                 if r.status_code not in (408, 409, 429, 500, 502, 503, 504, 529):
                     break
         return None, last
 
-    resp, _fail = _open_upstream()
-    if resp is None:
-        # Always 503: clients read 429 as "your quota is used up", which this is not.
-        status = 503
-        msg = ('Respuesta interrumpida: Deiza Code está muy solicitado ahora mismo (503). Se reintentará la conexión.'
-               if _fail and _fail[0] == 429 else
-               'Respuesta interrumpida: no se pudo completar la conexión con Deiza Code (503). Se reintentará.')
-        logger.error(f'Code upstream failed after retries user={user_id} model={model_id}: {_fail}')
-        return jsonify({'error': {'message': msg, 'type': 'server_error'}}), status
-
     if not stream:
-        try:
-            up = resp.json()
-        except Exception:
-            return jsonify({'error': {'message': 'Invalid upstream response', 'type': 'server_error'}}), 502
-        text = ''
-        _msg = {}
-        _finish = 'stop'
-        try:
-            _msg = up['choices'][0]['message'] or {}
-            text = _msg.get('content') or ''
-            _finish = up['choices'][0].get('finish_reason') or 'stop'
-        except Exception:
-            pass
-        usage = up.get('usage') or {}
-        _charge(usage.get('prompt_tokens'), usage.get('completion_tokens'), len(text), usage)
-        _out_msg = {'role': 'assistant', 'content': text}
-        for _field in ('reasoning', 'reasoning_content'):
-            if isinstance(_msg.get(_field), str):
-                _out_msg[_field] = _msg[_field]
-        if _msg.get('tool_calls'):
-            _out_msg['tool_calls'] = _msg['tool_calls']
-            _out_msg['content'] = text or None
-        if not text.strip() and not _out_msg.get('tool_calls'):
-            return jsonify({'error': {'message': 'Respuesta interrumpida: Deiza Code no devolvió contenido útil. Reintenta la petición.', 'type': 'server_error'}}), 503
-        _remember_reasoning(_out_msg)
-        return jsonify({
-            'id': up.get('id') or f'chatcmpl-{created}', 'object': 'chat.completion', 'created': created, 'model': model_id,
-            'choices': [{'index': 0, 'message': _out_msg, 'finish_reason': _finish}],
-            'usage': {'prompt_tokens': usage.get('prompt_tokens', 0), 'completion_tokens': usage.get('completion_tokens', 0),
-                      'total_tokens': usage.get('total_tokens', 0)},
-            'deiza_usage_state': 'grace' if grace else 'ok',
-        })
+        resp, _fail = _open_upstream()
+        if resp is None:
+            # Always 503: clients read 429 as "your quota is used up", which this is not.
+            msg = ('Respuesta interrumpida: Deiza Code está muy solicitado ahora mismo (503). Se reintentará la conexión.'
+                   if _fail and _fail[0] == 429 else
+                   'Respuesta interrumpida: no se pudo completar la conexión con Deiza Code (503). Se reintentará.')
+            logger.error(f'Code upstream failed after retries user={user_id} model={model_id}: {_fail}')
+            return jsonify({'error': {'message': msg, 'type': 'server_error'}}), 503
+
+        for _ns_attempt in range(3):
+            try:
+                up = resp.json()
+            except Exception:
+                up = None
+            text = ''
+            _msg = {}
+            _finish = 'stop'
+            if isinstance(up, dict):
+                try:
+                    _msg = up['choices'][0]['message'] or {}
+                    text = _msg.get('content') or ''
+                    _finish = up['choices'][0].get('finish_reason') or 'stop'
+                except Exception:
+                    pass
+                usage = up.get('usage') or {}
+            else:
+                usage = {}
+            if text.strip() or _msg.get('tool_calls'):
+                _charge(usage.get('prompt_tokens'), usage.get('completion_tokens'), len(text), usage)
+                _out_msg = {'role': 'assistant', 'content': text}
+                for _field in ('reasoning', 'reasoning_content'):
+                    if isinstance(_msg.get(_field), str):
+                        _out_msg[_field] = _msg[_field]
+                if _msg.get('tool_calls'):
+                    _out_msg['tool_calls'] = _msg['tool_calls']
+                    _out_msg['content'] = text or None
+                if text:
+                    from identity_guard import rewrite as _idg_rewrite   # identity guard v1 (non-streamed answers)
+                    try:
+                        _id_name = _identity
+                    except NameError:
+                        _id_name = 'Deiza'
+                    _out_msg['content'] = _idg_rewrite(_out_msg['content'], _id_name) if _out_msg.get('content') else _out_msg['content']
+                _remember_reasoning(_out_msg)
+                _remember_native(_out_msg, resp)
+                try:
+                    resp.close()
+                except Exception:
+                    pass
+                return jsonify({
+                    'id': up.get('id') or f'chatcmpl-{created}', 'object': 'chat.completion', 'created': created, 'model': model_id,
+                    'choices': [{'index': 0, 'message': _out_msg, 'finish_reason': _finish}],
+                    'usage': {'prompt_tokens': usage.get('prompt_tokens', 0), 'completion_tokens': usage.get('completion_tokens', 0),
+                              'total_tokens': usage.get('total_tokens', 0)},
+                    'deiza_usage_state': 'grace' if grace else 'ok',
+                })
+            if _ns_attempt < 2:
+                try:
+                    resp.close()
+                except Exception:
+                    pass
+                globals().setdefault('_CODE_ENGINE_COOLDOWN', {})[payload['model']] = time.time() + 15.0
+                if payload['model'] != CODE_MODEL_LIQUID and _finish != 'length':
+                    payload['model'] = CODE_MODEL_LIQUID
+                    payload['reasoning_effort'] = 'low'
+                elif _finish == 'length' or payload['model'] == SOLID5_FALLBACK_MODEL:
+                    payload['model'] = (_CODER_MODEL
+                                        if payload['model'] != _CODER_MODEL
+                                        else 'deepseek.v3.2')
+                    payload.pop('reasoning_effort', None)
+                else:
+                    payload['model'] = (SOLID5_FALLBACK_MODEL if SOLID5_FALLBACK_MODEL != payload['model']
+                                        else _CODER_MODEL)
+                    payload.pop('reasoning_effort', None)
+                resp, _fail = _open_upstream()
+                if resp is not None:
+                    continue
+            break
+        return jsonify({'error': {'message': 'Respuesta interrumpida: Deiza Code no devolvió contenido útil. Reintenta la petición.', 'type': 'server_error'}}), 503
+
+    resp = None
 
     def _generate():
         global _solid_cooldown_until
+        import contextvars as _open_cv
+        import threading as _open_thr
+        if grace:
+            yield ': deiza-usage {"state": "grace"}\n\n'
+        up = resp
+        if up is None:
+            # Open upstream inside the SSE generator while emitting keepalive pings every 10s
+            # so headers reach Caddy/keepalive/Cloudflare in <10ms even during multi-engine failover.
+            _open_box = {}
+
+            def _open_bg():
+                try:
+                    _open_box['res'] = _open_upstream()
+                except BaseException as _oe:
+                    _open_box['exc'] = _oe
+
+            _ot = _open_thr.Thread(target=_open_cv.copy_context().run, args=(_open_bg,), daemon=True)
+            _ot.start()
+            while _ot.is_alive():
+                _ot.join(10.0)
+                if _ot.is_alive():
+                    yield ': ping\n\n'
+            if 'exc' in _open_box:
+                raise _open_box['exc']
+            up, _fail = _open_box.get('res', (None, ('error', 'upstream open failed')))
+            if up is None:
+                msg = ('Respuesta interrumpida: Deiza Code está muy solicitado ahora mismo (503). Se reintentará la conexión.'
+                       if _fail and _fail[0] == 429 else
+                       'Respuesta interrumpida: no se pudo completar la conexión con Deiza Code (503). Se reintentará.')
+                logger.error(f'Code upstream failed after retries user={user_id} model={model_id}: {_fail}')
+                yield f"data: {json.dumps({'error': {'message': msg, 'type': 'server_error'}})}\n\n"
+                yield 'data: [DONE]\n\n'
+                return
         text_len = 0
         usage = {}
         useful = False          # visible content or a tool call already reached the client
         finish = None
         attempts = 1
-        up = resp
-        if grace:
-            yield ': deiza-usage {"state": "grace"}\n\n'
         while True:
           upstream_error = None
           finish = None        # each retry must receive its own terminal finish marker
@@ -3276,10 +3928,49 @@ def _omniscient_completions(user_id, data, stream, model_id, created, upstream_m
           _calls = {}
           _answer = ''
           up.encoding = 'utf-8'   # text/event-stream has no charset: requests would decode as latin-1
+          from identity_guard import IdentityGuard
           try:
-            for raw in up.iter_lines(decode_unicode=True):
-                if time.time() - _t0 > 240:
+              _id_name = _identity
+          except NameError:      # harnesses that run this generator on its own
+              _id_name = 'Deiza'
+          _idg = IdentityGuard(_id_name)
+          _guard = None
+          if _l6_request and payload['model'] == _requested_engine and not useful:
+              from liquid6_launch import FirstOutputGuard
+              _guard = FirstOutputGuard(up, _CODE_L6_FIRST_OUTPUT.get(payload.get('reasoning_effort') or 'low', 20.0))
+          import queue as _code_q
+          import threading as _code_thr
+          _line_q = _code_q.Queue(maxsize=256)
+          _pump_stop = _code_thr.Event()
+
+          def _pump_lines():
+              try:
+                  for _rline in up.iter_lines(decode_unicode=True):
+                      if _pump_stop.is_set():
+                          break
+                      _line_q.put(('line', _rline))
+              except Exception as _pe:
+                  _line_q.put(('exc', _pe))
+              finally:
+                  _line_q.put(('eof', None))
+
+          _pump_t = _code_thr.Thread(target=_pump_lines, daemon=True)
+          _pump_t.start()
+          try:
+            while True:
+                # One long tool call (a whole file at 32k tokens) on a slow engine needs minutes; a
+                # 4-minute cap cut healthy answers mid-file. Stalls are caught by the read timeout.
+                if time.time() - _t0 > 900:
                     upstream_error = {'message': 'generation deadline exceeded'}
+                    break
+                try:
+                    _ev_kind, raw = _line_q.get(timeout=12.0)
+                except _code_q.Empty:
+                    yield ': ping\n\n'
+                    continue
+                if _ev_kind == 'exc':
+                    raise raw
+                if _ev_kind == 'eof':
                     break
                 if raw is None:
                     continue
@@ -3312,9 +4003,22 @@ def _omniscient_completions(user_id, data, stream, model_id, created, upstream_m
                 try:
                     _ch = (chunk.get('choices') or [{}])[0]
                     _d = _ch.get('delta', {}) or {}
+                    # identity guard v1: bookkeeping uses the raw text; the client gets the rewrite (a short tail is
+                    # held back and released before a tool call or with the finish)
+                    _raw_txt = _d.get('content') if isinstance(_d.get('content'), str) else ''
+                    if _raw_txt or _d.get('tool_calls') or _ch.get('finish_reason'):
+                        _shown = _idg.feed(_raw_txt)
+                        if _d.get('tool_calls') or _ch.get('finish_reason'):
+                            _shown += _idg.flush()
+                        if _raw_txt or _shown:
+                            _d['content'] = _shown
+                            if isinstance(_ch, dict):
+                                _ch['delta'] = _d
+                    if _d.pop('_deiza_thinking', False):
+                        yield ': deiza-thinking\n\n'
                     if _ch.get('finish_reason'):
                         finish = _ch.get('finish_reason')
-                    _answer += _d.get('content') or ''
+                    _answer += _raw_txt
                     for _field in ('reasoning', 'reasoning_content'):
                         if isinstance(_d.get(_field), str):
                             _reasoning[_field] = _reasoning.get(_field, '') + _d[_field]
@@ -3325,10 +4029,12 @@ def _omniscient_completions(user_id, data, stream, model_id, created, upstream_m
                         _fn = _tc.get('function') or {}
                         _slot['function']['name'] += _fn.get('name') or ''
                         _slot['function']['arguments'] += _fn.get('arguments') or ''
-                    _c = len(_d.get('content') or '')
+                    _c = len(_raw_txt)
                     text_len += _c
                     if _c or _d.get('tool_calls'):
                         useful = True
+                        if _guard:
+                            _guard.mark()
                     for _tc in (_d.get('tool_calls') or []):
                         text_len += len(((_tc.get('function') or {}).get('arguments')) or '')
                 except Exception:
@@ -3346,21 +4052,37 @@ def _omniscient_completions(user_id, data, stream, model_id, created, upstream_m
           except Exception as e:
             upstream_error = {'message': f'stream: {e}'}
           finally:
+            _pump_stop.set()
+            if _guard:
+                _guard.cancel()
             try:
                 up.close()
             except Exception:
                 pass
+          _tail = _idg.flush()
+          if _tail:
+              # stream ended without a finish marker: release the held text before deciding what comes next
+              yield 'data: ' + json.dumps({'id': f'chatcmpl-{created}', 'object': 'chat.completion.chunk', 'created': created,
+                                           'model': model_id, 'choices': [{'index': 0, 'delta': {'content': _tail},
+                                                                          'finish_reason': None}]}) + '\n\n'
+          if _guard and _guard.fired and not useful:
+              logger.warning(f'Code Liquid 6 no first output in time - handing over to Liquid 5.5 user={user_id}')
+              _CODE_L6_COOLDOWN['until'] = time.time() + 20.0
           # code proxy terminal integrity v1: reasoning alone is not a completed answer, and
           # EOF/[DONE] without an explicit terminal finish must not be reported as success.
           if upstream_error is None and useful and finish in ('stop', 'tool_calls', 'length', 'content_filter', 'function_call'):
-              _saved = dict({'role': 'assistant', 'content': _answer or None}, **_reasoning)
+              from identity_guard import rewrite as _idg_rewrite
+              # saved as the client received it, so the history it sends back finds its reasoning again
+              _saved = dict({'role': 'assistant', 'content': _idg_rewrite(_answer, _id_name) or None}, **_reasoning)
               if _calls:
                   _saved['tool_calls'] = [_calls[k] for k in sorted(_calls)]
               _remember_reasoning(_saved)
+              _remember_native(_saved, up)
               break
           _why = (f'error {str(upstream_error)[:300]}' if upstream_error is not None else
                   f'incomplete answer (finish={finish})' if useful else f'empty answer (finish={finish})')
-          if not useful and attempts < 2:
+          # seamless resume v1: up to two retries, and a retry never repeats the engine that just came back empty
+          if not useful and attempts < 3 and not (isinstance(upstream_error, dict) and upstream_error.get('non_retryable')):
               logger.warning(f'Code upstream {_why} - retrying once user={user_id} model={model_id}')
               attempts += 1
               if usage:
@@ -3374,12 +4096,35 @@ def _omniscient_completions(user_id, data, stream, model_id, created, upstream_m
               # An HTTP 200 stream can still contain an upstream failure.
               # Advance the same cascade used for HTTP failures before
               # reopening; no text/tool output has reached the client.
-              if payload['model'] == SOLID5_MODEL:
+              # Liquid 6 first: it shares K3 with the old Solid id but falls back to Liquid 5.5 only.
+              if _l6_request and payload['model'] == _requested_engine:
+                  _CODE_L6_COOLDOWN['until'] = max(_CODE_L6_COOLDOWN['until'], time.time() + 20.0)
+                  payload['model'] = SOLID55_MODEL
+              elif _l6_request and payload['model'] == SOLID55_MODEL:
+                  payload['model'] = CODE_MODEL_LIQUID
+              elif payload['model'] in _SOLID_K3_MODELS:
                   with _SOLID_COOLDOWN_LOCK:
                       _solid_cooldown_until = time.time() + 30.0
-                  payload['model'] = CODE_MODEL_LIQUID if _liquid55 else SOLID5_FALLBACK_MODEL
+                  payload['model'] = (SOLID5_MODEL if payload['model'] == SOLID55_MODEL != SOLID5_MODEL
+                                      else CODE_MODEL_LIQUID if _liquid55 else SOLID5_FALLBACK_MODEL)
+              elif (payload['model'] == CODE_MODEL_LIQUID and _requested_engine != CODE_MODEL_LIQUID
+                    and SOLID5_FALLBACK_MODEL != CODE_MODEL_LIQUID):
+                  # K2.5 sometimes spends the whole turn reasoning and returns nothing: try another engine
+                  payload['model'] = SOLID5_FALLBACK_MODEL
+                  payload.pop('reasoning_effort', None)
               elif payload['model'] == SOLID5_FALLBACK_MODEL:
+                  if globals().get('CODE_API_KEY'):
+                      payload['model'] = _CODER_MODEL
+                      payload.pop('reasoning_effort', None)
+                  else:
+                      payload['model'] = CODE_MODEL_LIQUID
+                      payload['reasoning_effort'] = 'low'
+              elif payload['model'] == _CODER_MODEL:
+                  payload['model'] = 'deepseek.v3.2'
+                  payload.pop('reasoning_effort', None)
+              elif payload['model'] == 'deepseek.v3.2':
                   payload['model'] = CODE_MODEL_LIQUID
+                  payload['reasoning_effort'] = 'low'
               nxt, _retry_failure = _open_upstream()
               if nxt is not None:
                   up = nxt
@@ -3429,7 +4174,7 @@ def code_chat_completions():
     if mapping:
         upstream_model, tier = mapping
     else:
-        if raw_model in ('deiza-liquid-5.5', 'liquid-5.5') or not _own_client():
+        if raw_model in ('deiza-liquid-5.5', 'liquid-5.5', 'deiza-gas-5.5', 'gas-5.5') + _CODE_L6_IDS or not _own_client():
             return api_error(404, 'model_not_found',
                              f"The model '{raw_model}' does not exist. Use one of: "
                              + ', '.join(m['id'] for m in public_api_models()) + ' (GET https://deiza.org/api/v1/models).',
@@ -3443,9 +4188,9 @@ def code_chat_completions():
     _plan = user_obj.get_plan()
     # plans v3: the API and Deiza Code (desktop app, CLI) are for Friend and Signet; Free can look, not run them.
     if _plan == 'free':
-        return api_error(403, 'plan_required', 'The Deiza API and Deiza Code are included in the Friend and Signet plans. See https://deiza.org/plans',
+        return api_error(403, 'plan_required', 'The Deiza API and Deiza Code are included in every paid plan and in the free 7-day trial. See https://deiza.org/plans',
                          legacy={'error': 'plan_required', 'model': raw_model, 'plan': 'free',
-                                 'message': 'Deiza Code está incluido en Friend y Signet. Mira los planes en https://deiza.org/plans'})
+                                 'message': 'Deiza Code está incluido en todos los planes de pago y en la prueba gratis de 7 días. Mira https://deiza.org/plans'})
     if not can_use:
         if reason == 'model_sublimit':
             return api_error(429, 'model_sublimit', f"Your {_plan} plan reached this model's limit for the current 5-hour window. Try another model or wait for the reset.",
@@ -3833,6 +4578,9 @@ def send_message():
     if not data:
         return jsonify({'error': 'Request body is required'}), 400
 
+    if gas55_requested(data) and not gas55_enabled():
+        return jsonify({'error': 'model_not_found'}), 404
+
     message = data.get('message', '').strip()
     chat_id = data.get('chat_id')
     model = _normalize_model(data.get('model', 'liquid'))
@@ -3915,6 +4663,8 @@ def send_message():
         language = data.get('language', 'en')
         ai_response = ai_service.send_message(
             message=message, history=prior_history, model=model, files=files, language=language,
+            variant='gas45' if str(data.get('model', '')).lower() in ('gas-4.5', 'deiza-gas-4.5') or data.get('model_variant') == 'gas45' else data.get('model_variant'),
+            effort=data.get('effort') or data.get('reasoning_effort'),
             memory_context=_build_memory_context(user_obj),
         )
 
@@ -3933,7 +4683,7 @@ def send_message():
 
         # Record usage
         if user_obj and tokens_used > 0:
-            user_obj.record_usage(tokens_used, model)
+            user_obj.record_usage(tokens_used, billing_model(model, data.get('model_variant')))
             db.session.commit()
 
         return jsonify({
@@ -3952,6 +4702,26 @@ def send_message():
     except Exception as e:
         logger.error(f'Error sending message: {e}', exc_info=True)
         db.session.rollback()
+        if getattr(e, 'reason', None) == 'output_limit':
+            partial_content = getattr(e, 'partial_content', '')
+            tokens_used = max(0, int(getattr(e, 'tokens_used', 0)))
+            partial_id = None
+            if partial_content:
+                partial_message = Message(chat_id=chat.id, role='assistant', content=partial_content,
+                                          artifact_data=None)
+                partial_message.meta_data = {'incomplete': True, 'finish_reason': 'length'}
+                db.session.add(partial_message)
+                chat.updated_at = datetime.utcnow()
+            if user_obj and tokens_used:
+                user_obj.record_usage(tokens_used, billing_model(model, data.get('model_variant')))
+            db.session.commit()
+            if partial_content:
+                partial_id = partial_message.id
+            friendly = ('He alcanzado el límite de esta respuesta. Puedes pedir «continúa» para seguir.'
+                        if language == 'es' else 'This response reached its output limit. Ask me to continue.')
+            return jsonify({'error': friendly, 'code': 'output_limit', 'incomplete': True,
+                            'partial_content': partial_content, 'chat_id': chat.id,
+                            'message_id': partial_id, 'tokens_used': tokens_used}), 422
         return jsonify({'error': 'Failed to process message. Please try again.'}), 500
 
 
@@ -4030,6 +4800,7 @@ def generate_chat_title(chat_id):
     if not first_msg:
         return jsonify({'title': chat.title}), 200
 
+    current_title = chat.title
     try:
         from ai_service import LANGUAGE_NAMES
         prompt = (
@@ -4043,8 +4814,10 @@ def generate_chat_title(chat_id):
             db.session.commit()
         return jsonify({'title': chat.title})
     except Exception as e:
-        logger.error(f'Title generation error: {e}')
-        return jsonify({'title': chat.title}), 200
+        # The chat can be deleted while its title is generated: roll back and answer with what we had.
+        db.session.rollback()
+        logger.warning(f'Title generation error: {e}')
+        return jsonify({'title': current_title}), 200
 
 
 @app.route('/api/chat/<int:chat_id>', methods=['DELETE', 'PATCH'])
@@ -4173,12 +4946,13 @@ def upload_file():
 @app.route('/api/stripe/checkout', methods=['POST'])
 @login_required
 def stripe_checkout():
-    """Create a Stripe Checkout session for upgrading plan (one-time payment)."""
+    """plans v4: Stripe Checkout for a subscription (personal monthly/yearly, team per person)."""
+    from stripe_service import PAID_PLANS
     user_id = session.get('user_id')
     data = request.get_json() or {}
     plan_key = data.get('plan_key', '')
 
-    if plan_key not in ('friend', 'signet'):
+    if plan_key not in PAID_PLANS:
         return jsonify({'error': 'Invalid plan'}), 400
 
     from models import User as UserModel
@@ -4192,9 +4966,25 @@ def stripe_checkout():
     if _blocked:
         return _blocked
 
+    _up = user_obj.plan
+    if (_up and _up.stripe_subscription_id and not _up.team_id and user_obj.get_plan() in ('friend', 'signet', 'ultra')
+            and plan_key in ('friend', 'signet', 'ultra')):
+        try:
+            from stripe_service import create_portal_session, price_for
+            kind = 'yearly' if data.get('interval') == 'yearly' else 'monthly'
+            url = create_portal_session(_up.stripe_customer_id, price_for(plan_key, kind).id, _up.stripe_subscription_id)
+            return jsonify({'url': url, 'change': True})
+        except Exception as e:
+            logger.error(f'Stripe plan change error: {e}', exc_info=True)
+            return jsonify({'error': 'Could not change plan'}), 500
     try:
         from stripe_service import create_checkout_session
-        url = create_checkout_session(user_obj.email, plan_key, user_obj.id)
+        url = create_checkout_session(
+            user_obj.email, plan_key, user_obj.id,
+            interval=('yearly' if data.get('interval') == 'yearly' else 'monthly'),
+            seats=data.get('seats'),
+            customer_id=(user_obj.plan.stripe_customer_id if user_obj.plan else None),
+            team_name=(data.get('team_name') or '').strip()[:60] or None)
         return jsonify({'url': url})
     except Exception as e:
         logger.error(f'Stripe checkout error: {e}', exc_info=True)
@@ -4209,7 +4999,7 @@ def gift_checkout():
     user_id = flask_session.get('user_id')
     data = request.json or {}
     plan_key = data.get('plan_key', '')
-    if plan_key not in ('friend', 'signet'):
+    if plan_key not in ('friend', 'signet', 'ultra'):
         return jsonify({'error': 'Invalid plan'}), 400
     _blocked = require_withdrawal_waiver(user_id, plan_key, gift=True)
     if _blocked:
@@ -4284,7 +5074,7 @@ def admin_gift_generate():
     data = request.json or {}
     plan_key = data.get('plan_key', 'friend')
     count = min(int(data.get('count', 1)), 100)
-    if plan_key not in ('friend', 'signet'):
+    if plan_key not in ('friend', 'signet', 'ultra'):
         return jsonify({'error': 'Invalid plan'}), 400
 
     def gen_code():
@@ -4338,7 +5128,25 @@ def stripe_webhook():
     event_type = event['type']
     logger.info(f'Stripe webhook: {event_type}')
 
-    if event_type == 'checkout.session.completed':
+    if event_type == 'checkout.session.completed' and event['data']['object'].get('mode') == 'subscription':
+        try:
+            _subscription_checkout_once(event['data']['object'])
+        except Exception as _se:
+            logger.error(f'Subscription checkout handling failed: {_se}', exc_info=True)
+            return jsonify({'error': 'retry'}), 500
+    elif event_type in ('invoice.paid', 'invoice.payment_succeeded'):
+        try:
+            _subscription_invoice_paid(event['data']['object'])
+        except Exception as _se:
+            logger.error(f'Invoice handling failed: {_se}', exc_info=True)
+            return jsonify({'error': 'retry'}), 500
+    elif event_type in ('customer.subscription.updated', 'customer.subscription.deleted'):
+        try:
+            _subscription_changed(event['data']['object'], deleted=event_type.endswith('deleted'))
+        except Exception as _se:
+            logger.error(f'Subscription update handling failed: {_se}', exc_info=True)
+            return jsonify({'error': 'retry'}), 500
+    elif event_type == 'checkout.session.completed':
         cs = event['data']['object']
         # Only handle paid sessions (payment_status = paid)
         if cs.get('payment_status') == 'paid':
@@ -4409,7 +5217,7 @@ def _send_gift_email(to_email, code, plan_key):
     frontend_url = os.getenv("FRONTEND_URL", "https://deiza.org")
     if not api_key:
         raise ValueError("RESEND_API_KEY not configured")
-    plan_names = {"friend": "Friend", "signet": "Signet"}
+    plan_names = {"friend": "Friend", "signet": "Signet", "ultra": "Ultra"}
     plan_name = plan_names.get(plan_key, plan_key.capitalize())
     redeem_url = f"{frontend_url}/redeem/{code}"
     html = (
@@ -4449,6 +5257,341 @@ def _send_gift_email(to_email, code, plan_key):
     if resp.status_code >= 400:
         raise Exception(f"Resend error {resp.status_code}: {resp.text[:200]}")
     logger.info(f"Gift email sent, resend_id={resp.json().get(chr(105)+chr(100))}")
+
+# ── plans v4: subscriptions and teams ─────────────────────────────────────────────────────────
+SUBSCRIPTION_GRACE = timedelta(days=2)   # the renewal invoice can take a little while to be paid
+
+
+def _set_user_plan(user_id, plan_key, expires_at, customer_id=None, subscription_id=None, team_id=None):
+    from models import User as UserModel, UserPlan
+    u = UserModel.query.get(int(user_id))
+    if not u:
+        return None
+    up = u.plan
+    if not up:
+        up = UserPlan(user_id=u.id, plan_key=plan_key)
+        db.session.add(up)
+    up.plan_key = plan_key
+    up.expires_at = expires_at
+    up.activated_at = up.activated_at or datetime.utcnow()
+    if customer_id:
+        up.stripe_customer_id = customer_id
+    if subscription_id is not None:
+        up.stripe_subscription_id = subscription_id
+    up.team_id = team_id
+    return up
+
+
+def _new_invite_code():
+    import secrets as _secrets
+    return _secrets.token_urlsafe(12)
+
+
+def _sync_team_members(team):
+    """Every member of a team has the team's plan until the team's paid period ends."""
+    from models import UserPlan
+    for up in UserPlan.query.filter_by(team_id=team.id).all():
+        up.plan_key = team.plan_key
+        up.expires_at = team.expires_at
+
+
+def _subscription_checkout_once(cs):
+    """instant activation v1: the webhook and the page's confirmation may arrive together. One Redis lock per
+    subscription keeps them from creating two teams; the second one finds the work done."""
+    key = f"deiza:subcheckout:{cs.get('subscription') or cs.get('id')}"
+    locked = False
+    try:
+        if _redis_client is not None:
+            for _ in range(50):
+                if _redis_client.set(key, '1', nx=True, ex=30):
+                    locked = True
+                    break
+                time.sleep(0.2)
+    except Exception:
+        locked = False
+    try:
+        _subscription_checkout_done(cs)
+    finally:
+        if locked:
+            try:
+                _redis_client.delete(key)
+            except Exception:
+                pass
+
+
+@app.route('/api/stripe/checkout/confirm', methods=['POST'])
+@login_required
+def stripe_checkout_confirm():
+    """instant activation v1: on return from Stripe the page confirms its Checkout session, so the plan is
+    active at once even when the webhook is late. Only a paid session of this same user is applied."""
+    user_id = session.get('user_id')
+    sid = str((request.get_json(silent=True) or {}).get('session_id') or '').strip()
+    if not sid.startswith('cs_') or len(sid) > 200:
+        return jsonify({'error': 'Invalid session'}), 400
+    try:
+        from stripe_service import retrieve_checkout_session
+        cs = retrieve_checkout_session(sid)
+    except Exception as e:
+        logger.warning(f'Checkout confirm: cannot read {sid[:24]}: {e}')
+        return jsonify({'active': False, 'pending': True})
+    owner = str((cs.get('metadata') or {}).get('user_id') or cs.get('client_reference_id') or '')
+    if owner != str(user_id):
+        return jsonify({'error': 'Not your session'}), 403
+    if cs.get('mode') != 'subscription' or cs.get('status') != 'complete' or \
+            cs.get('payment_status') not in ('paid', 'no_payment_required'):
+        return jsonify({'active': False, 'pending': True})
+    try:
+        _subscription_checkout_once(cs)
+    except Exception as e:
+        db.session.rollback()
+        logger.error(f'Checkout confirm failed for {sid[:24]}: {e}', exc_info=True)
+        return jsonify({'active': False, 'pending': True})
+    from models import User as _UC
+    _u = _UC.query.get(user_id)
+    logger.info(f'Checkout confirmed on return: user={user_id} plan={_u.get_plan() if _u else None}')
+    return jsonify({'active': True, 'plan': _u.get_plan() if _u else None})
+
+
+def _subscription_checkout_done(cs):
+    from stripe_service import retrieve_subscription, subscription_period_end, subscription_plan, TEAM_PLANS
+    from models import Team
+    sub = retrieve_subscription(cs.get('subscription'))
+    meta = sub.get('metadata') or cs.get('metadata') or {}
+    user_id = meta.get('user_id') or cs.get('client_reference_id')
+    plan_key, seats = subscription_plan(sub)
+    if not (user_id and plan_key):
+        logger.warning('Subscription checkout without user/plan: %s', cs.get('id'))
+        return
+    end = datetime.utcfromtimestamp(subscription_period_end(sub) or time.time() + 31 * 86400) + SUBSCRIPTION_GRACE
+    customer = cs.get('customer')
+    from models import UserPlan as _UPold
+    _old = _UPold.query.filter_by(user_id=int(user_id)).first()
+    if _old and _old.stripe_subscription_id and _old.stripe_subscription_id != sub['id'] and not _old.team_id:
+        from stripe_service import cancel_at_period_end
+        cancel_at_period_end(_old.stripe_subscription_id)
+    if plan_key in TEAM_PLANS:
+        team = Team.query.filter_by(stripe_subscription_id=sub['id']).first()
+        if not team:
+            team = Team(owner_id=int(user_id), plan_key=plan_key, seats=seats, invite_code=_new_invite_code(),
+                        name=(meta.get('team_name') or 'Mi equipo')[:80],
+                        stripe_customer_id=customer, stripe_subscription_id=sub['id'])
+            db.session.add(team)
+            db.session.flush()
+        team.plan_key, team.seats, team.expires_at = plan_key, seats, end
+        _set_user_plan(user_id, plan_key, end, customer, sub['id'], team.id)
+        _sync_team_members(team)
+    else:
+        _set_user_plan(user_id, plan_key, end, customer, sub['id'], None)
+    db.session.commit()
+    logger.info(f'Subscription {sub["id"]}: user {user_id} plan={plan_key} seats={seats} until {end.date()}')
+
+
+def _subscription_invoice_paid(inv):
+    sub_id = inv.get('subscription') or ((inv.get('parent') or {}).get('subscription_details') or {}).get('subscription')
+    if not sub_id:
+        return
+    from stripe_service import retrieve_subscription
+    _subscription_changed(retrieve_subscription(sub_id), deleted=False)
+
+
+def _subscription_changed(sub, deleted=False):
+    """Renewal, plan or seat change, cancellation. The plan lasts until the end of the paid period."""
+    from stripe_service import subscription_period_end, subscription_plan, TEAM_PLANS
+    from models import Team, UserPlan
+    plan_key, seats = subscription_plan(sub)
+    status = sub.get('status')
+    end_ts = subscription_period_end(sub)
+    if deleted or status in ('canceled', 'incomplete_expired', 'unpaid'):
+        end = datetime.utcnow()
+    elif status in ('active', 'trialing', 'past_due') and end_ts:
+        end = datetime.utcfromtimestamp(end_ts) + SUBSCRIPTION_GRACE
+    else:
+        return
+    team = Team.query.filter_by(stripe_subscription_id=sub['id']).first()
+    if team:
+        if plan_key in TEAM_PLANS:
+            team.plan_key = plan_key
+        team.seats, team.expires_at = seats, end
+        _sync_team_members(team)
+        if deleted:
+            for up in UserPlan.query.filter_by(team_id=team.id).all():
+                up.plan_key, up.expires_at = 'free', None
+        db.session.commit()
+        return
+    up = UserPlan.query.filter_by(stripe_subscription_id=sub['id']).first()
+    if not up:
+        user_id = (sub.get('metadata') or {}).get('user_id')
+        if not user_id or deleted:
+            return
+        _cur = UserPlan.query.filter_by(user_id=int(user_id)).first()
+        if _cur and _cur.stripe_subscription_id and _cur.plan_key != 'free':
+            return   # an older subscription the user replaced: it no longer drives the plan
+        up = _set_user_plan(user_id, plan_key, end, sub.get('customer'), sub['id'], None)
+        if not up:
+            return
+    if deleted or end <= datetime.utcnow():
+        up.plan_key, up.expires_at = 'free', None
+    else:
+        up.plan_key, up.expires_at = plan_key or up.plan_key, end
+    db.session.commit()
+
+
+def _warm_stripe_prices():
+    try:
+        from stripe_service import _prices
+        _prices()
+    except Exception as _we:
+        logger.warning(f'Stripe price warm-up failed: {_we}')
+
+
+threading.Thread(target=_warm_stripe_prices, daemon=True).start()
+
+
+@app.route('/api/trial/start', methods=['POST'])
+@login_required
+def trial_start():
+    """plans v4.1: one free week of the trial plan per account, no card. Back to Free when it ends."""
+    from models import User as UserModel, UserPlan, PLANS
+    user_obj = UserModel.query.get(session.get('user_id'))
+    if not user_obj:
+        return jsonify({'error': 'User not found'}), 404
+    if user_obj.get_plan() != 'free':
+        return jsonify({'error': 'not_free', 'plan': user_obj.get_plan()}), 409
+    up = user_obj.plan
+    if up and up.trial_used_at:
+        return jsonify({'error': 'trial_used'}), 409
+    now = datetime.utcnow()
+    if not up:
+        up = UserPlan(user_id=user_obj.id, plan_key='free')
+        db.session.add(up)
+    up.plan_key = 'prueba'
+    up.activated_at = now
+    up.expires_at = now + timedelta(days=PLANS['prueba']['trial_days'])
+    up.trial_used_at = now
+    up.team_id = None
+    db.session.commit()
+    logger.info(f'Trial week started: user {user_obj.id} until {up.expires_at.date()}')
+    return jsonify({'success': True, 'plan': 'prueba', 'expires_at': up.expires_at.isoformat() + 'Z'})
+
+
+@app.route('/api/stripe/portal', methods=['POST'])
+@login_required
+def stripe_portal():
+    """Billing portal: cancel the renewal, change the card, download invoices."""
+    from models import User as UserModel, Team
+    user_obj = UserModel.query.get(session.get('user_id'))
+    customer = user_obj.plan.stripe_customer_id if (user_obj and user_obj.plan) else None
+    if not customer:
+        team = Team.query.filter_by(owner_id=user_obj.id).order_by(Team.id.desc()).first() if user_obj else None
+        customer = team.stripe_customer_id if team else None
+    if not customer:
+        return jsonify({'error': 'no_billing'}), 404
+    try:
+        from stripe_service import create_portal_session
+        return jsonify({'url': create_portal_session(customer)})
+    except Exception as e:
+        logger.error(f'Stripe portal error: {e}', exc_info=True)
+        return jsonify({'error': 'Could not open billing portal'}), 500
+
+
+def _my_team(user_obj):
+    from models import Team
+    if user_obj.plan and user_obj.plan.team_id:
+        t = Team.query.get(user_obj.plan.team_id)
+        if t:
+            return t
+    return Team.query.filter_by(owner_id=user_obj.id).order_by(Team.id.desc()).first()
+
+
+@app.route('/api/team', methods=['GET', 'PATCH'])
+@login_required
+def team_info():
+    from models import User as UserModel
+    user_obj = UserModel.query.get(session.get('user_id'))
+    team = _my_team(user_obj) if user_obj else None
+    if not team:
+        return jsonify({'team': None})
+    owner = team.owner_id == user_obj.id
+    if request.method == 'PATCH':
+        if not owner:
+            return jsonify({'error': 'forbidden'}), 403
+        name = ((request.get_json(silent=True) or {}).get('name') or '').strip()[:80]
+        if name:
+            team.name = name
+            db.session.commit()
+    d = team.to_dict(with_members=True)
+    if not owner:
+        d.pop('invite_code', None)
+        d['members'] = [{'name': m['name'], 'owner': m['owner'], 'id': m['id']} for m in d['members']]
+    d['is_owner'] = owner
+    d['invite_url'] = f"{os.getenv('FRONTEND_URL', 'https://deiza.org')}/join/{team.invite_code}" if owner else None
+    return jsonify({'team': d})
+
+
+@app.route('/api/team/invite/<code>', methods=['GET'])
+def team_invite_check(code):
+    from models import Team, User as UserModel
+    team = Team.query.filter_by(invite_code=(code or '')[:32]).first()
+    if not team or not team.expires_at or team.expires_at < datetime.utcnow():
+        return jsonify({'valid': False}), 404
+    owner = UserModel.query.get(team.owner_id)
+    used = len(team.members())
+    return jsonify({'valid': True, 'name': team.name, 'plan': team.plan_key,
+                    'owner': (owner.name or 'Deiza') if owner else 'Deiza', 'full': used >= team.seats})
+
+
+@app.route('/api/team/join', methods=['POST'])
+@login_required
+def team_join():
+    from models import Team, User as UserModel
+    code = ((request.get_json(silent=True) or {}).get('code') or '')[:32]
+    team = Team.query.filter_by(invite_code=code).first()
+    if not team or not team.expires_at or team.expires_at < datetime.utcnow():
+        return jsonify({'error': 'invalid_invite'}), 404
+    user_obj = UserModel.query.get(session.get('user_id'))
+    if user_obj.plan and user_obj.plan.team_id == team.id:
+        return jsonify({'success': True, 'plan': team.plan_key, 'already': True})
+    if len(team.members()) >= team.seats:
+        return jsonify({'error': 'team_full'}), 409
+    cur = user_obj.get_plan()
+    if cur != 'free' and user_obj.plan and user_obj.plan.stripe_subscription_id and not user_obj.plan.team_id:
+        return jsonify({'error': 'has_subscription', 'plan': cur}), 409
+    _set_user_plan(user_obj.id, team.plan_key, team.expires_at, None, None, team.id)
+    db.session.commit()
+    return jsonify({'success': True, 'plan': team.plan_key, 'team': team.name})
+
+
+@app.route('/api/team/members/<int:member_id>', methods=['DELETE'])
+@login_required
+def team_remove_member(member_id):
+    from models import UserPlan, User as UserModel
+    user_obj = UserModel.query.get(session.get('user_id'))
+    team = _my_team(user_obj)
+    if not team:
+        return jsonify({'error': 'no_team'}), 404
+    if team.owner_id != user_obj.id and member_id != user_obj.id:
+        return jsonify({'error': 'forbidden'}), 403
+    if member_id == team.owner_id:
+        return jsonify({'error': 'owner_cannot_leave'}), 400
+    up = UserPlan.query.filter_by(user_id=member_id, team_id=team.id).first()
+    if up:
+        up.plan_key, up.expires_at, up.team_id = 'free', None, None
+        db.session.commit()
+    return jsonify({'success': True})
+
+
+@app.route('/api/team/invite/rotate', methods=['POST'])
+@login_required
+def team_rotate_invite():
+    from models import User as UserModel
+    user_obj = UserModel.query.get(session.get('user_id'))
+    team = _my_team(user_obj)
+    if not team or team.owner_id != user_obj.id:
+        return jsonify({'error': 'forbidden'}), 403
+    team.invite_code = _new_invite_code()
+    db.session.commit()
+    return jsonify({'invite_url': f"{os.getenv('FRONTEND_URL', 'https://deiza.org')}/join/{team.invite_code}"})
+
 
 def _activate_one_time_plan(user_id: int, plan_key: str, duration_days: int = 30, customer_id: str = None):
     """Activate a paid plan for a user for duration_days after a one-time payment."""
@@ -4490,7 +5633,8 @@ def transcribe_audio():
     if 'audio' not in request.files:
         return jsonify({'error': 'No audio file provided'}), 400
     user_id = session.get('user_id')
-    if not check_rate_limit(user_id):
+    # live dictation v2: dictation has its own bucket (live previews every ~1.3 s must not eat the chat's)
+    if not check_rate_limit(f'tx:{user_id}', 150):
         return jsonify({'error': 'Too many requests'}), 429
 
     audio_file = request.files['audio']
@@ -4538,7 +5682,8 @@ def transcribe_audio():
 
 
 # Daily TTS character budget per plan (chars/day).
-TTS_DAILY_CHARS = {'free': 40_000, 'friend': 200_000, 'signet': 800_000}
+TTS_DAILY_CHARS = {'free': 40_000, 'friend': 200_000, 'signet': 800_000, 'ultra': 3_000_000,
+                   'team': 800_000, 'company': 2_000_000}
 _tts_usage_mem: dict = {}
 
 
@@ -4645,10 +5790,28 @@ def get_plan():
         days_remaining = max(0, delta.days)
         expires_at = user_obj.plan.expires_at.isoformat()
 
+    gratis_usage = None
+    if plan_key == 'free':
+        # plans v4.1: Free chats run in their own (bigger) bucket; that is the usage the user sees
+        user_obj.usage_bucket = 'gratis'
+        usage = gratis_usage = user_obj.get_current_usage()
+        user_obj.usage_bucket = None
+    trial_available = plan_key == 'free' and not (user_obj.plan and user_obj.plan.trial_used_at)
+    team = None
+    if user_obj.plan and user_obj.plan.team_id:
+        from models import Team as _TeamP
+        _t = _TeamP.query.get(user_obj.plan.team_id)
+        if _t:
+            team = {'id': _t.id, 'name': _t.name, 'is_owner': _t.owner_id == user_obj.id}
     return jsonify({
         'plan': plan_key,
         'plan_info': plan_info,
         'usage': usage,
+        'gratis_usage': gratis_usage,
+        'trial_available': trial_available,
+        'trial_days': PLANS['prueba']['trial_days'],
+        'team': team,
+        'subscription': bool(user_obj.plan and user_obj.plan.stripe_subscription_id),
         'has_stripe_customer': bool(user_obj.plan and user_obj.plan.stripe_customer_id),
         'days_remaining': days_remaining,
         'expires_at': expires_at,
@@ -5283,7 +6446,7 @@ def search_api():
     """Deiza Search - real grounding web search + direct links + realtime cards."""
     # Public endpoint: throttle per user (or per IP when anonymous) so one client
     # cannot exhaust the shared model quota for everyone else.
-    _who = session.get('user_id') or f"ip:{request.headers.get('X-Forwarded-For', request.remote_addr or '0.0.0.0').split(',')[0].strip()}"
+    _who = session.get('user_id') or f"ip:{_client_ip() or 'unknown'}"
     if not check_rate_limit(f'search:{_who}'):
         return jsonify({'error': 'Demasiadas busquedas seguidas. Espera un momento.', 'ai_overview': '', 'sources': [], 'direct_link': None, 'data': None}), 429
     try:

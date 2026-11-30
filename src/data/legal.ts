@@ -26,7 +26,7 @@ export const OWNER = {
   hostingProvider: 'Contabo GmbH (Múnich, Alemania — Unión Europea)',
 };
 
-export const LEGAL_VERSION = '2026-09-17';
+export const LEGAL_VERSION = '2026-11-20';
 export const WITHDRAWAL_WAIVER_VERSION = '2026-09-17';
 
 export type LegalSlug = 'aviso-legal' | 'privacidad' | 'cookies' | 'terminos' | 'reembolsos';
@@ -357,13 +357,13 @@ export const LEGAL_DOCS: LegalDoc[] = [
         h: { es: 'Planes, precios y pago', en: 'Plans, prices and payment' },
         p: {
           es: [
-            'El plan **Free** es gratuito y tiene límites de uso. Los planes de pago (**Friend** y **Signet**) se contratan por un **periodo de 30 días** mediante un **pago único** a través de Stripe; **no se renuevan automáticamente** ni guardamos tu tarjeta. Los precios se muestran en euros con IVA incluido en la página de [Planes](/plans). Cada plan incluye un cupo de uso por modelo que se muestra en la propia aplicación; al agotarse, el uso se reanuda en la siguiente ventana.',
-            'También puedes comprar un **código regalo** para que otra persona active un plan. Los códigos caducan si no se canjean en el plazo indicado al comprarlos.',
+            'El plan **Free** es gratuito y tiene límites de uso. Cada cuenta Free puede activar **una sola vez una semana de prueba** gratuita: no pide tarjeta, no genera ningún cobro y termina sola a los 7 días. Los planes personales de pago (**Friend**, **Signet** y **Ultra**) y los de equipo (**Team** y **Company**, con precio por persona) son **suscripciones mensuales o anuales** que se cobran a través de Stripe y **se renuevan automáticamente** al final de cada periodo con la misma tarjeta, hasta que las canceles. **No hay permanencia:** puedes cancelar la renovación cuando quieras desde [Planes](/plans) → «Gestionar suscripción»; el plan sigue activo hasta el final del periodo ya pagado y no se vuelve a cobrar. Si cambias a un plan superior, se cobra solo la diferencia proporcional del periodo en curso. Los precios se muestran en euros con IVA incluido. Te avisaremos con antelación de cualquier cambio de precio, que se aplicará desde la siguiente renovación. Cada plan incluye un cupo de uso que se muestra en la propia aplicación; al agotarse, el uso se reanuda en la siguiente ventana.',
+            'También puedes comprar un **código regalo** (pago único, sin renovación) para que otra persona active 30 días de un plan personal. Los códigos caducan si no se canjean en el plazo indicado al comprarlos.',
             'Como el servicio es digital y empieza a prestarse inmediatamente, al pagar te pediremos que confirmes expresamente que quieres empezar ya y que renuncias al derecho de desistimiento. Los detalles están en la [Política de reembolsos](/legal/reembolsos).',
           ],
           en: [
-            'The **Free** plan is free and has usage limits. Paid plans (**Friend** and **Signet**) are purchased for a **30-day period** as a **one-off payment** through Stripe; **they do not renew automatically** and we do not store your card. Prices are shown in euros, VAT included, on the [Plans](/plans) page. Each plan includes a usage allowance per model shown in the app; once exhausted, use resumes in the next window.',
-            'You can also buy a **gift code** so someone else can activate a plan. Codes expire if not redeemed within the period shown at purchase.',
+            'The **Free** plan is free and has usage limits. Each Free account can turn on **a single free trial week**: no card, no charge, and it ends on its own after 7 days. Paid personal plans (**Friend**, **Signet** and **Ultra**) and team plans (**Team** and **Company**, priced per person) are **monthly or yearly subscriptions** charged through Stripe that **renew automatically** at the end of each period with the same card until you cancel. **No commitment:** you can cancel the renewal at any time from [Plans](/plans) → “Manage subscription”; the plan stays active until the end of the period already paid and you are not charged again. Upgrading charges only the prorated difference for the current period. Prices are shown in euros, VAT included. We will notify you in advance of any price change, which applies from the next renewal. Each plan includes a usage allowance shown in the app; once exhausted, use resumes in the next window.',
+            'You can also buy a **gift code** (one-off payment, no renewal) so someone else can activate 30 days of a personal plan. Codes expire if not redeemed within the period shown at purchase.',
             'Because the service is digital and starts immediately, at checkout we will ask you to expressly confirm that you want to start now and waive the right of withdrawal. Details are in the [Refund policy](/legal/reembolsos).',
           ],
         },
@@ -443,8 +443,8 @@ export const LEGAL_DOCS: LegalDoc[] = [
     title: { es: 'Política de reembolsos', en: 'Refund policy' },
     short: { es: 'Sin devoluciones; los fallos se compensan', en: 'No refunds; faults are compensated' },
     intro: {
-      es: 'Aplicable a los planes Friend y Signet y a los códigos regalo. Está redactada conforme al Real Decreto Legislativo 1/2007 (Ley General para la Defensa de los Consumidores y Usuarios) y a la Directiva (UE) 2019/770 sobre contenidos y servicios digitales.',
-      en: 'Applies to the Friend and Signet plans and to gift codes. Drafted in accordance with Spanish Royal Legislative Decree 1/2007 (General Law for the Protection of Consumers and Users) and Directive (EU) 2019/770 on digital content and services.',
+      es: 'Aplicable a los planes de pago (Friend, Signet, Ultra, Team y Company) y a los códigos regalo. Está redactada conforme al Real Decreto Legislativo 1/2007 (Ley General para la Defensa de los Consumidores y Usuarios) y a la Directiva (UE) 2019/770 sobre contenidos y servicios digitales.',
+      en: 'Applies to the paid plans (Friend, Signet, Ultra, Team and Company) and to gift codes. Drafted in accordance with Spanish Royal Legislative Decree 1/2007 (General Law for the Protection of Consumers and Users) and Directive (EU) 2019/770 on digital content and services.',
     },
     sections: [
       {
@@ -460,12 +460,12 @@ export const LEGAL_DOCS: LegalDoc[] = [
           es: [
             'Como consumidor, la ley te reconoce 14 días para desistir de una compra a distancia. **Ese derecho no se aplica a los servicios digitales cuya ejecución ha comenzado con tu consentimiento expreso y tu reconocimiento de que pierdes el derecho de desistimiento** (art. 103.a y 103.m TRLGDCU; art. 16 de la Directiva 2011/83/UE).',
             'Por eso, antes de pagar te mostramos una casilla que debes marcar: «Solicito que el plan se active inmediatamente y entiendo que, al hacerlo, pierdo el derecho de desistimiento de 14 días». Guardamos la fecha, la versión del texto y la IP de esa confirmación. Sin marcarla no se puede completar la compra.',
-            'En consecuencia, **no se aceptan devoluciones** por cambio de opinión, por no haber usado el plan, por haber elegido un plan distinto al deseado, ni por el cupo de uso no consumido al terminar los 30 días.',
+            'En consecuencia, **no se aceptan devoluciones** por cambio de opinión, por no haber usado el plan, por haber elegido un plan distinto al deseado, ni por el cupo de uso no consumido al terminar el periodo. Cancelar la suscripción evita las renovaciones siguientes, pero no devuelve el periodo en curso.',
           ],
           en: [
             'As a consumer, the law gives you 14 days to withdraw from a distance purchase. **That right does not apply to digital services whose performance has begun with your express consent and your acknowledgement that you lose the right of withdrawal** (art. 103.a and 103.m TRLGDCU; art. 16 of Directive 2011/83/EU).',
             'That is why, before paying, we show a box you must tick: “I request that the plan be activated immediately and understand that by doing so I lose the 14-day right of withdrawal”. We record the date, the text version and the IP of that confirmation. The purchase cannot be completed without it.',
-            'Consequently, **no refunds are accepted** for change of mind, for not having used the plan, for having chosen a different plan than intended, or for usage allowance left over at the end of the 30 days.',
+            'Consequently, **no refunds are accepted** for change of mind, for not having used the plan, for having chosen a different plan than intended, or for usage allowance left over at the end of the period. Cancelling the subscription stops future renewals but does not refund the current period.',
           ],
         },
       },

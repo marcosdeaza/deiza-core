@@ -1,6 +1,7 @@
 import { useId, useMemo, useState } from 'react';
 import { ChevronDown, ChevronUp } from 'lucide-react';
 import { useLanguage } from '@/contexts/LanguageContext';
+import RoseLoader from './RoseLoader';
 import styles from './DeizaLoader.module.css';
 
 interface DeizaLoaderProps {
@@ -10,33 +11,13 @@ interface DeizaLoaderProps {
   thinkingSteps?: string[];
 }
 
-// A continuous ink thread, with no start/end frame or disappearing stroke.
-const INK_THREAD = 'M7 24 C3 15 13 5 22 10 C31 15 20 35 31 32 C41 30 44 18 35 13 C25 7 18 30 7 24 Z';
-
 const cleanStep = (step: string) => step
   .replace(/^#+\s*/, '')
   .replace(/\*\*|__|`/g, '')
   .replace(/\s+/g, ' ')
   .trim();
 
-const InkThread = () => (
-  <svg
-    className={styles.mark}
-    viewBox="0 0 48 40"
-    fill="none"
-    stroke="currentColor"
-    strokeWidth="1.7"
-    strokeLinecap="round"
-    strokeLinejoin="round"
-    aria-hidden="true"
-    focusable="false"
-  >
-    <path className={styles.track} d={INK_THREAD} />
-    <path className={styles.ink} d={INK_THREAD} pathLength="100" />
-  </svg>
-);
-
-const DeizaLoader = ({ fullScreen = false, language, thinkingSteps = [] }: DeizaLoaderProps) => {
+const DeizaLoader = ({ fullScreen = false, language, model, thinkingSteps = [] }: DeizaLoaderProps) => {
   const { t } = useLanguage();
   const [expanded, setExpanded] = useState(false);
   const historyId = useId();
@@ -59,7 +40,7 @@ const DeizaLoader = ({ fullScreen = false, language, thinkingSteps = [] }: Deiza
       data-deiza-loader
     >
       <div className={styles.surface}>
-        <InkThread />
+        <RoseLoader size={fullScreen ? 64 : 40} model={model} className={styles.mark} />
         <div className={styles.content}>
           {/* Keep the SVG and text node mounted when live status changes. */}
           <p className={styles.label} role="status" aria-live="polite" aria-atomic="true" title={label}>

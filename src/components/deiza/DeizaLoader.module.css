@@ -14,20 +14,6 @@
 
 .mark {
   display: block;
-  flex: 0 0 40px;
-  width: 40px;
-  height: 40px;
-  color: hsl(var(--primary));
-}
-
-.track {
-  opacity: 0.18;
-}
-
-.ink {
-  stroke-dasharray: 26 74;
-  stroke-dashoffset: 0;
-  animation: ink-flow 2.8s linear infinite;
 }
 
 .content {
@@ -113,12 +99,6 @@
   width: min(100%, 320px);
 }
 
-.fullScreen .mark {
-  flex-basis: 60px;
-  width: 60px;
-  height: 60px;
-}
-
 .fullScreen .content {
   width: 100%;
   padding: 0;
@@ -127,16 +107,4 @@
 
 .fullScreen .label {
   font-size: 13px;
-}
-
-@keyframes ink-flow {
-  to { stroke-dashoffset: -100; }
-}
-
-@media (prefers-reduced-motion: reduce) {
-  .ink {
-    animation: none;
-    stroke-dasharray: none;
-    opacity: 0.75;
-  }
 }

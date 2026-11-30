@@ -389,13 +389,13 @@ class BrowserOwner(threading.Thread):
                 if 'ERR_' in str(e) or 'Timeout' in str(e):
                     raise ValueError(f'page did not load: {str(e)[:160]}')
                 raise
-            self._settle(page, 900)
+            self._settle(page, 350)
         elif action == 'click':
             x, y = float(a.get('x', 0)), float(a.get('y', 0))
             if not (0 <= x <= VW and 0 <= y <= VH):
                 raise ValueError('click outside the page')
             page.mouse.click(x, y)
-            self._settle(page, 250 if light else 700)
+            self._settle(page, 40 if light else 220)
         elif action == 'type':
             text = str(a.get('text') or '')[:2000]
             if a.get('clear'):
@@ -404,10 +404,10 @@ class BrowserOwner(threading.Thread):
             if light:
                 page.keyboard.insert_text(text)     # the user's typing: no per-key delay
             else:
-                page.keyboard.type(text, delay=8)
+                page.keyboard.insert_text(text)
             if a.get('submit'):
                 page.keyboard.press('Enter')
-                self._settle(page, 1200)
+                self._settle(page, 450)
             else:
                 page.wait_for_timeout(30 if light else 250)
         elif action == 'click_text':
