@@ -41,6 +41,7 @@ const CodePage = lazy(() => lazyRetry(() => import('./pages/Code')));
 const LegalPage = lazy(() => lazyRetry(() => import('./pages/Legal')));
 const CliAuth = lazy(() => lazyRetry(() => import('./pages/CliAuth')));
 const DesktopPage = lazy(() => lazyRetry(() => import('./pages/Desktop')));
+const Worm = lazy(() => lazyRetry(() => import('./pages/Worm')));
 
 const queryClient = new QueryClient({
   defaultOptions: {
@@ -89,6 +90,12 @@ const NativeRoot = () => {
 };
 
 /** App-shell glue: in-app browser for external links, deep links, Android back. */
+/** The cookie notice everywhere except the full-screen easter egg at /worm. */
+const SiteCookieNotice = () => {
+  const { pathname } = useLocation();
+  return pathname === '/worm' ? null : <CookieNotice />;
+};
+
 const NativeShell = () => {
   const navigate = useNavigate();
   const location = useLocation();
@@ -164,9 +171,10 @@ const App = () => (
                   <Route path="/refunds" element={<Navigate to="/legal/reembolsos" replace />} />
                   <Route path="/aviso-legal" element={<Navigate to="/legal/aviso-legal" replace />} />
                   <Route path="/documentacion" element={<StaticDocs />} />
+                  <Route path="/worm" element={<Worm />} />
                   <Route path="*" element={<NotFound />} />
                 </Routes>
-                {!native && !isDesktopApp() && <CookieNotice />}
+                {!native && !isDesktopApp() && <SiteCookieNotice />}
               </Suspense>
             </BrowserRouter>
           </TooltipProvider>

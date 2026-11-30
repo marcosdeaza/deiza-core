@@ -8,7 +8,8 @@ import RoseParticles from './RoseParticles';
  *
  * It has the exact shape of the media that is coming (the backend fixes the aspect ratio before
  * generating). Inside, a swarm of pigment motes spirals into the Deiza rose (rose particles v1),
- * and while waiting the user can play "la oruga": a caterpillar that eats pigment petals. It is
+ * and while waiting the user can play "la oruga" (an easter egg: tap the frame or press an arrow key;
+ * it also lives full screen at /worm): a caterpillar that eats pigment petals. It is
  * drawn by hand on a canvas in the Deiza palette (wine, garnet, rose, gold, cream), moves smoothly
  * between cells, swallows (a bulge travels down the body and the eaten colour becomes a new tail
  * segment), and now and then a golden pollen worth three appears for a few seconds.
@@ -24,12 +25,6 @@ export const aspectValue = (aspect?: string) => RATIOS[aspect || ''] || 1;
 export const imageBoxStyle = (aspect?: string): CSSProperties => {
   const r = aspectValue(aspect);
   return { aspectRatio: String(r), width: `min(100%, 28rem, calc(60vh * ${r.toFixed(4)}))` };
-};
-
-/** While the caterpillar game is open the frame grows so the board is comfortable to play. */
-const playBoxStyle = (aspect?: string): CSSProperties => {
-  const r = aspectValue(aspect);
-  return { aspectRatio: String(r), width: `min(100%, 38rem, calc(74vh * ${r.toFixed(4)}))` };
 };
 
 /** Wine ground under the particle swarm (both themes: the motes glow on dark). */
@@ -68,18 +63,20 @@ const shade = (c: RGB, k: number): RGB => (k >= 0 ? mix(c, [255, 255, 255], k) :
 const rgba = (c: RGB, a = 1) => `rgba(${Math.round(c[0])},${Math.round(c[1])},${Math.round(c[2])},${a})`;
 const pick = <T,>(arr: T[]) => arr[Math.floor(Math.random() * arr.length)];
 
-function gridDims(aspect?: string): { cols: number; rows: number } {
-  const r = aspectValue(aspect);
-  if (r >= 1.55) return { cols: 15, rows: 9 };
-  if (r >= 1.2) return { cols: 13, rows: 10 };
-  if (r <= 0.65) return { cols: 9, rows: 15 };
-  if (r <= 0.85) return { cols: 10, rows: 13 };
-  return { cols: 12, rows: 12 };
+/** Square cells whose grid follows the frame's shape; `target` is roughly how many cells there are. */
+function gridDims(ratio: number, target = 144): { cols: number; rows: number } {
+  return {
+    cols: Math.max(8, Math.round(Math.sqrt(target * ratio))),
+    rows: Math.max(8, Math.round(Math.sqrt(target / ratio))),
+  };
 }
 
 interface Food { x: number; y: number; tone: RGB; bonus: boolean; bornReal: number; bornClock: number; rot: number }
 interface Spark { x: number; y: number; vx: number; vy: number; life: number; max: number; r: number; tone: RGB }
-interface Pop { x: number; y: number; t0: number; text: string; tone: RGB }
+interface Pop { x: number; y: number; t0: number; text: string; tone: RGB; big?: boolean }
+interface Ring { x: number; y: number; t0: number; tone: RGB; max: number }
+/** Pollen drifting over the board, in board units (0..1) so it survives a resize. */
+interface Mote { x: number; y: number; vx: number; vy: number; r: number; ph: number; a: number }
 
 interface Game {
   body: Pt[];
@@ -101,8 +98,18 @@ interface Game {
   headAngle: number;
   sparks: Spark[];
   pops: Pop[];
+  rings: Ring[];
+  motes: Mote[];
   hitAt: number;
+  /** Eaten in quick succession: from 3 in a row each petal is worth double. */
+  combo: number;
+  lastEat: number;
+  chompAt: number;
+  /** Segments already burst into petals after a crash (tail first). */
+  popped: number;
 }
+
+const COMBO_MS = 3400;
 
 const BONUS_MS = 6500;
 const stepFor = (score: number) => Math.max(92, 165 - score * 2.4);
@@ -117,7 +124,8 @@ function freeCell(cols: number, rows: number, g: Pick<Game, 'body'> & Partial<Pi
   for (let y = 0; y < rows; y++) {
     for (let x = 0; x < cols; x++) {
       if (taken.has(`${x},${y}`)) continue;
-      (Math.abs(x - head.x) + Math.abs(y - head.y) < 3 ? near : free).push({ x, y });
+      // the top row sits under the floating HUD: only used when nothing else is free
+      (y === 0 || Math.abs(x - head.x) + Math.abs(y - head.y) < 3 ? near : free).push({ x, y });
     }
   }
   const pool = free.length ? free : near;
@@ -153,7 +161,16 @@ function newGame(cols: number, rows: number, real = 0): Game {
     headAngle: 0,
     sparks: [],
     pops: [],
+    rings: [],
+    motes: Array.from({ length: 18 }, () => ({
+      x: Math.random(), y: Math.random(), vx: (Math.random() - 0.5) * 0.000012, vy: -0.000006 - Math.random() * 0.00001,
+      r: 0.6 + Math.random() * 1.6, ph: Math.random() * Math.PI * 2, a: 0.12 + Math.random() * 0.22,
+    })),
     hitAt: -1e9,
+    combo: 0,
+    lastEat: -1e9,
+    chompAt: -1e9,
+    popped: 0,
   };
   g.food = makeFood(cols, rows, g, false, real, 0);
   return g;
@@ -191,18 +208,22 @@ const KEY_DIR: Record<string, Dir> = {
 };
 
 interface OrugaProps {
-  aspect?: string;
+  /** Shape of the board: width / height of the frame it fills. */
+  ratio: number;
+  /** Roughly how many cells the board has (more on a full page). */
+  cells?: number;
   es: boolean;
   /** What the server is doing and for how long: shown in the HUD while the game covers the frame. */
-  status: string;
-  elapsed: number;
+  status?: string;
+  elapsed?: number;
   /** Direction of the key that opened the game: it starts moving that way at once. */
   initialDir?: Dir;
-  onClose: () => void;
+  /** Without it there is no close button and Escape pauses (the /worm page). */
+  onClose?: () => void;
 }
 
-const OrugaGame = ({ aspect, es, status, elapsed, initialDir, onClose }: OrugaProps) => {
-  const { cols, rows } = gridDims(aspect);
+export const OrugaGame = ({ ratio, cells = 144, es, status, elapsed, initialDir, onClose }: OrugaProps) => {
+  const [{ cols, rows }] = useState(() => gridDims(ratio, cells));
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const sizeRef = useRef({ w: 0, h: 0, dpr: 1 });
   const gameRef = useRef<Game>(newGame(cols, rows));
@@ -283,7 +304,11 @@ const OrugaGame = ({ aspect, es, status, elapsed, initialDir, onClose }: OrugaPr
         else togglePause();
         return;
       }
-      if (k === 'escape') { e.preventDefault(); onClose(); }
+      if (k === 'escape') {
+        e.preventDefault();
+        if (onClose) onClose();
+        else if (g.phase !== 'over') togglePause();
+      }
     };
     window.addEventListener('keydown', onKey, { passive: false });
     return () => window.removeEventListener('keydown', onKey);
@@ -320,6 +345,7 @@ const OrugaGame = ({ aspect, es, status, elapsed, initialDir, onClose }: OrugaPr
   useEffect(() => {
     let raf = 0;
     let last = performance.now();
+    let drawFailed = false;
 
     const cellSize = () => {
       const { w, h } = sizeRef.current;
@@ -350,6 +376,17 @@ const OrugaGame = ({ aspect, es, status, elapsed, initialDir, onClose }: OrugaPr
       }
 
       g.prev = g.body.map(p => ({ ...p }));
+      // Pollen shed by the tail while it walks.
+      if (!reducedMotion.current && Math.random() < 0.7) {
+        const tl = g.body[g.body.length - 1];
+        const c0 = cellSize();
+        const { w: w0, h: h0 } = sizeRef.current;
+        const tx = (w0 - c0 * cols) / 2 + (tl.x + 0.5) * c0;
+        const ty = (h0 - c0 * rows) / 2 + (tl.y + 0.5) * c0;
+        g.sparks.push({ x: tx + (Math.random() - 0.5) * c0 * 0.4, y: ty + (Math.random() - 0.5) * c0 * 0.4,
+          vx: (Math.random() - 0.5) * 0.01, vy: -0.012 - Math.random() * 0.01, life: 700, max: 700,
+          r: c0 * (0.04 + Math.random() * 0.04), tone: g.tones[g.tones.length - 1] ?? ROSE });
+      }
       const next = [head, ...g.body];
       if (grow) {
         g.tones.push(g.digest[growAt].tone);
@@ -365,12 +402,18 @@ const OrugaGame = ({ aspect, es, status, elapsed, initialDir, onClose }: OrugaPr
       const oy = (h - cell * rows) / 2;
       const at = (p: Pt) => ({ x: ox + (p.x + 0.5) * cell, y: oy + (p.y + 0.5) * cell });
 
-      const eat = (f: Food, points: number) => {
+      const eat = (f: Food, base: number) => {
+        g.combo = g.clock - g.lastEat < COMBO_MS ? g.combo + 1 : 1;
+        g.lastEat = g.clock;
+        g.chompAt = g.real;
+        const points = base * (g.combo >= 3 ? 2 : 1);
         g.score += points;
         g.digest.push({ tone: f.bonus ? GOLD : f.tone, idx: 0 });
         const c = at(f);
-        burst(g, c.x, c.y, f.tone, f.bonus ? 26 : 14, cell);
-        g.pops.push({ x: c.x, y: c.y, t0: g.real, text: `+${points}`, tone: f.bonus ? GOLD : CREAM });
+        burst(g, c.x, c.y, f.tone, (f.bonus ? 26 : 14) + Math.min(16, g.combo * 3), cell);
+        g.rings.push({ x: c.x, y: c.y, t0: g.real, tone: f.bonus ? GOLD : f.tone, max: f.bonus ? 2.6 : 1.7 + Math.min(1.2, g.combo * 0.2) });
+        g.pops.push({ x: c.x, y: c.y, t0: g.real, text: `+${points}`, tone: f.bonus || g.combo >= 3 ? GOLD : CREAM });
+        if (g.combo >= 3) g.pops.push({ x: c.x, y: c.y - cell * 0.7, t0: g.real + 90, text: `${es ? 'racha' : 'streak'} ×${g.combo}`, tone: GOLD, big: true });
         setScore(g.score);
         if (g.score > bestRef.current) {
           bestRef.current = g.score;
@@ -410,6 +453,7 @@ const OrugaGame = ({ aspect, es, status, elapsed, initialDir, onClose }: OrugaPr
 
       ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
       ctx.clearRect(0, 0, w, h);
+      const dead0 = g.phase === 'over';
 
       // Hit: short shake.
       const sinceHit = t - g.hitAt;
@@ -418,13 +462,16 @@ const OrugaGame = ({ aspect, es, status, elapsed, initialDir, onClose }: OrugaPr
         ctx.translate((Math.random() - 0.5) * cell * 0.4 * k, (Math.random() - 0.5) * cell * 0.4 * k);
       }
 
-      // Board: a clean wine sheet with a soft checker, filling the frame.
-      const r0 = Math.min(18, cell * 0.45);
+      // Board: the whole frame is the wine sheet; the playing area is the checker inside it.
+      const r0 = Math.min(10, cell * 0.28);
+      ctx.fillStyle = 'rgb(26,10,16)';
+      ctx.fillRect(0, 0, w, h);
+      const edge = Math.min(ox, oy) > 2;
       ctx.save();
       ctx.beginPath();
-      ctx.roundRect(ox, oy, bw, bh, r0);
+      if (edge) ctx.roundRect(ox, oy, bw, bh, r0); else ctx.rect(ox, oy, bw, bh);
       ctx.clip();
-      ctx.fillStyle = 'rgba(34,13,20,0.94)';
+      ctx.fillStyle = 'rgb(36,14,21)';
       ctx.fillRect(ox, oy, bw, bh);
       ctx.fillStyle = 'rgba(255,236,228,0.035)';
       for (let y = 0; y < rows; y++) {
@@ -436,6 +483,37 @@ const OrugaGame = ({ aspect, es, status, elapsed, initialDir, onClose }: OrugaPr
       ctx.fillStyle = vignette;
       ctx.fillRect(ox, oy, bw, bh);
 
+      // Streak glow: the board warms up while the caterpillar is on a roll.
+      const onRoll = g.combo >= 3 && g.clock - g.lastEat < COMBO_MS && !dead0;
+      if (onRoll) {
+        const k = 1 - (g.clock - g.lastEat) / COMBO_MS;
+        const warm = ctx.createRadialGradient(ox + bw / 2, oy + bh / 2, Math.min(bw, bh) * 0.3, ox + bw / 2, oy + bh / 2, Math.max(bw, bh) * 0.75);
+        warm.addColorStop(0, 'rgba(236,184,116,0)');
+        warm.addColorStop(1, `rgba(236,184,116,${0.16 * k * (0.75 + 0.25 * Math.sin(t / 140))})`);
+        ctx.fillStyle = warm;
+        ctx.fillRect(ox, oy, bw, bh);
+      }
+
+      // Drifting pollen
+      for (const m of g.motes) {
+        const tw = 0.6 + 0.4 * Math.sin(t / 700 + m.ph);
+        ctx.fillStyle = `rgba(250,226,200,${m.a * tw})`;
+        ctx.beginPath();
+        ctx.arc(ox + m.x * bw, oy + m.y * bh, m.r * Math.max(1, cell / 36), 0, Math.PI * 2);
+        ctx.fill();
+      }
+
+      // Shockwaves from each bite
+      for (const rg of g.rings) {
+        const k = clamp01((t - rg.t0) / 520);
+        const e = 1 - Math.pow(1 - k, 3);
+        ctx.strokeStyle = rgba(rg.tone, 0.55 * (1 - k));
+        ctx.lineWidth = Math.max(1, cell * 0.09 * (1 - k));
+        ctx.beginPath();
+        ctx.arc(rg.x, rg.y, cell * (0.35 + rg.max * e), 0, Math.PI * 2);
+        ctx.stroke();
+      }
+
       // Petal
       const f = g.food;
       {
@@ -444,7 +522,12 @@ const OrugaGame = ({ aspect, es, status, elapsed, initialDir, onClose }: OrugaPr
         const appear = clamp01((t - f.bornReal) / 260);
         const pop = appear < 1 ? 1 - Math.pow(1 - appear, 3) + Math.sin(appear * Math.PI) * 0.25 : 1;
         const s = cell * 0.44 * pop * (1 + 0.035 * Math.sin(t / 320));
-        const bob = reducedMotion.current ? 0 : Math.sin(t / 520 + f.x) * cell * 0.035;
+        // falls in from above with a little bounce, spinning
+        const fall = reducedMotion.current ? 1 : clamp01((t - f.bornReal) / 480);
+        const c1 = 1.70158, c3 = c1 + 1;
+        const land = 1 + c3 * Math.pow(fall - 1, 3) + c1 * Math.pow(fall - 1, 2);
+        const drop = (1 - land) * cell * 1.6;
+        const bob = (reducedMotion.current ? 0 : Math.sin(t / 520 + f.x) * cell * 0.035) - drop;
         const glow = ctx.createRadialGradient(fx, fy, 0, fx, fy, cell * 0.9);
         glow.addColorStop(0, rgba(f.tone, 0.30 * appear));
         glow.addColorStop(1, rgba(f.tone, 0));
@@ -452,7 +535,7 @@ const OrugaGame = ({ aspect, es, status, elapsed, initialDir, onClose }: OrugaPr
         ctx.fillRect(fx - cell, fy - cell, cell * 2, cell * 2);
         ctx.save();
         ctx.translate(fx, fy + bob);
-        ctx.rotate(f.rot + Math.sin(t / 900 + f.x) * 0.16);
+        ctx.rotate(f.rot + Math.sin(t / 900 + f.x) * 0.16 + (1 - fall) * 2.4);
         // contact shadow
         ctx.save();
         ctx.translate(s * 0.08, s * 0.22);
@@ -586,10 +669,21 @@ const OrugaGame = ({ aspect, es, status, elapsed, initialDir, onClose }: OrugaPr
       const outline = rgba(dead ? shade(DEAD, -0.55) : shade(WINE, -0.55));
       const lw = Math.max(1.25, cell * 0.05);
 
+      // After a crash the caterpillar bursts into petals, tail first, the head last.
+      if (dead && !reducedMotion.current) {
+        while (g.popped < n && t - g.hitAt > 420 + g.popped * 55) {
+          const i = n - 1 - g.popped;
+          burst(g, pos[i].x, pos[i].y, g.tones[i] ?? ROSE, i === 0 ? 22 : 9, cell);
+          g.popped++;
+        }
+      }
+      const shown = dead ? n - g.popped : n;
+      if (shown <= 0) { /* everything has burst */ }
+
       // Soft contact shadow (one union path so it does not stack up)
       ctx.fillStyle = 'rgba(0,0,0,0.30)';
       ctx.beginPath();
-      for (let i = n - 1; i >= 0; i--) {
+      for (let i = shown - 1; i >= 0; i--) {
         const r = radius(i);
         ctx.moveTo(pos[i].x + r * 0.06 + r, pos[i].y + r * 0.26);
         ctx.arc(pos[i].x + r * 0.06, pos[i].y + r * 0.26, r, 0, Math.PI * 2);
@@ -598,7 +692,7 @@ const OrugaGame = ({ aspect, es, status, elapsed, initialDir, onClose }: OrugaPr
 
       // Little feet
       ctx.fillStyle = outline;
-      for (let i = n - 1; i >= 1; i--) {
+      for (let i = shown - 1; i >= 1; i--) {
         const r = radius(i);
         const tg = tangent(i);
         const nx = -tg.y;
@@ -616,13 +710,15 @@ const OrugaGame = ({ aspect, es, status, elapsed, initialDir, onClose }: OrugaPr
       ctx.lineWidth = cell * 0.78 + lw * 2;
       ctx.lineCap = 'round';
       ctx.lineJoin = 'round';
-      ctx.beginPath();
-      ctx.moveTo(pos[n - 1].x, pos[n - 1].y);
-      for (let i = n - 2; i >= 0; i--) ctx.lineTo(pos[i].x, pos[i].y);
-      ctx.stroke();
+      if (shown > 1) {
+        ctx.beginPath();
+        ctx.moveTo(pos[shown - 1].x, pos[shown - 1].y);
+        for (let i = shown - 2; i >= 0; i--) ctx.lineTo(pos[i].x, pos[i].y);
+        ctx.stroke();
+      }
 
       // Segments, tail first: flat colour, crisp outline, one highlight and a cream spot.
-      for (let i = n - 1; i >= 1; i--) {
+      for (let i = shown - 1; i >= 1; i--) {
         const r = radius(i);
         const c = toneOf(i);
         const { x, y } = pos[i];
@@ -650,8 +746,9 @@ const OrugaGame = ({ aspect, es, status, elapsed, initialDir, onClose }: OrugaPr
       }
 
       // Head
-      {
-        const r = radius(0);
+      if (shown > 0) {
+        const chomp = clamp01((t - g.chompAt) / 240);
+        const r = radius(0) * (1 + (chomp < 1 ? 0.16 * Math.sin(chomp * Math.PI) : 0));
         const { x, y } = pos[0];
         const target = Math.atan2(DELTA[g.dir].y, DELTA[g.dir].x);
         let diff = target - g.headAngle;
@@ -750,7 +847,12 @@ const OrugaGame = ({ aspect, es, status, elapsed, initialDir, onClose }: OrugaPr
         // mouth opens when a petal is close
         const hc = g.body[0];
         const near = [g.food, g.bonus].some(fd => fd && Math.abs(fd.x - hc.x) + Math.abs(fd.y - hc.y) <= 2);
-        if (!dead && near && running) {
+        if (!dead && chomp < 1) {
+          ctx.fillStyle = rgba(shade(WINE, -0.35));
+          ctx.beginPath();
+          ctx.ellipse(r * 0.7, 0, r * 0.18 * (1 - chomp * 0.6), r * Math.max(0.04, 0.3 * Math.sin(chomp * Math.PI)), 0, 0, Math.PI * 2);
+          ctx.fill();
+        } else if (!dead && near && running) {
           ctx.fillStyle = rgba(shade(WINE, -0.35));
           ctx.beginPath();
           ctx.ellipse(r * 0.72, 0, r * 0.12, r * 0.18, 0, 0, Math.PI * 2);
@@ -778,16 +880,20 @@ const OrugaGame = ({ aspect, es, status, elapsed, initialDir, onClose }: OrugaPr
 
       // +1
       for (const pp of g.pops) {
-        const k = clamp01((t - pp.t0) / 760);
-        ctx.font = `italic 600 ${Math.round(cell * 0.55)}px ${DISPLAY_FONT}`;
+        if (t < pp.t0) continue;
+        const k = clamp01((t - pp.t0) / (pp.big ? 1000 : 760));
+        const grow = pp.big ? 0.85 + 0.25 * Math.sin(Math.min(1, k * 3) * Math.PI) : 1;
+        ctx.font = `italic 600 ${Math.round(cell * (pp.big ? 0.5 : 0.55) * grow)}px ${DISPLAY_FONT}`;
         ctx.textAlign = 'center';
         ctx.textBaseline = 'middle';
-        const py = pp.y - cell * 0.55 - k * cell * 0.8;
+        const py = Math.max(oy + cell * 1.2, pp.y - cell * 0.55 - k * cell * 0.8);
+        const half = ctx.measureText(pp.text).width / 2 + cell * 0.15;
+        const px = Math.min(ox + bw - half, Math.max(ox + half, pp.x));
         ctx.lineWidth = Math.max(2, cell * 0.08);
         ctx.strokeStyle = `rgba(30,8,14,${0.7 * (1 - k * k)})`;
-        ctx.strokeText(pp.text, pp.x, py);
+        ctx.strokeText(pp.text, px, py);
         ctx.fillStyle = rgba(pp.tone, 1 - k * k);
-        ctx.fillText(pp.text, pp.x, py);
+        ctx.fillText(pp.text, px, py);
       }
 
       // Hit flash
@@ -824,13 +930,29 @@ const OrugaGame = ({ aspect, es, status, elapsed, initialDir, onClose }: OrugaPr
         s.life -= dt;
       }
       g.sparks = g.sparks.filter(s => s.life > 0);
-      g.pops = g.pops.filter(pp => g.real - pp.t0 < 760);
-      if (sizeRef.current.w > 0) draw();
+      g.pops = g.pops.filter(pp => g.real - pp.t0 < (pp.big ? 1000 : 760));
+      g.rings = g.rings.filter(rg => g.real - rg.t0 < 520);
+      if (!reducedMotion.current) {
+        for (const m of g.motes) {
+          m.x += m.vx * dt * 4; m.y += m.vy * dt * 4;
+          if (m.y < -0.02) { m.y = 1.02; m.x = Math.random(); }
+          if (m.x < -0.02) m.x = 1.02; else if (m.x > 1.02) m.x = -0.02;
+        }
+      }
+      // A drawing error must never stop the loop (the game would freeze).
+      if (sizeRef.current.w > 0) {
+        try { draw(); } catch (err) {
+          // unwind any save() the failed frame left open (restore on an empty stack does nothing)
+          const c = canvasRef.current?.getContext('2d');
+          for (let i = 0; i < 8; i++) c?.restore();
+          if (!drawFailed) { drawFailed = true; console.error('oruga draw', err); }
+        }
+      }
       raf = requestAnimationFrame(frame);
     };
     raf = requestAnimationFrame(frame);
     return () => cancelAnimationFrame(raf);
-  }, [cols, rows, setPhase]);
+  }, [cols, rows, setPhase, es]);
 
   // Swipe (touch and mouse drag). Turns as soon as the finger has travelled, no need to lift it.
   const onPointerDown = (e: ReactPointerEvent) => {
@@ -854,34 +976,39 @@ const OrugaGame = ({ aspect, es, status, elapsed, initialDir, onClose }: OrugaPr
     if (g.phase === 'ready' || g.phase === 'paused') togglePause();
   };
 
-  const glass = 'bg-[rgba(18,7,11,0.62)] backdrop-blur-md border border-white/[0.08]';
-  const iconBtn = `w-8 h-8 grid place-items-center rounded-full ${glass} text-white/70 hover:text-white hover:bg-[rgba(18,7,11,0.82)] transition-colors`;
+  const glass = 'bg-[rgba(18,7,11,0.5)] backdrop-blur-md border border-white/[0.08]';
+  const iconBtn = `w-8 h-8 grid place-items-center rounded-full ${glass} text-white/70 hover:text-white hover:bg-[rgba(18,7,11,0.8)] transition-colors`;
   const causeText = cause === 'wall'
     ? (es ? 'Contra la pared' : 'Hit the wall')
     : (es ? 'Se ha enredado' : 'Tangled up');
+  const veil = 'absolute inset-0 flex flex-col items-center justify-center text-center px-4';
 
   return (
     <div
-      className="absolute inset-0 z-10 flex flex-col p-2.5 bg-[rgba(14,5,8,0.45)] backdrop-blur-[3px] touch-none animate-in fade-in duration-300"
+      className="absolute inset-0 z-10 touch-none select-none animate-in fade-in zoom-in-[0.98] duration-300"
       onPointerDown={onPointerDown}
       onPointerMove={onPointerMove}
       onPointerUp={onPointerUp}
       onPointerCancel={() => { swipeRef.current = null; }}
     >
-      {/* HUD */}
-      <div className="flex items-center justify-between gap-2">
+      <canvas ref={canvasRef} className="absolute inset-0 w-full h-full block" aria-label={es ? 'Juego de la oruga' : 'Caterpillar game'} />
+
+      {/* HUD, floating over the board */}
+      <div className="absolute top-2.5 left-2.5 right-2.5 z-10 flex items-center justify-between gap-2 pointer-events-none">
         <div className={`inline-flex items-baseline gap-2.5 h-8 px-3.5 rounded-full shrink-0 whitespace-nowrap ${glass}`}>
-          <span className="self-center font-display text-[20px] leading-none text-[hsl(30_45%_95%)] tabular-nums">{score}</span>
+          <span key={score} className="self-center font-display text-[20px] leading-none text-[hsl(30_45%_95%)] tabular-nums animate-in zoom-in-150 duration-300">{score}</span>
           <span className="self-center font-body text-[9.5px] uppercase tracking-[0.18em] text-white/40">
             {es ? 'récord' : 'best'} <span className="text-white/75 tabular-nums tracking-normal">{best}</span>
           </span>
         </div>
-        <div className="flex items-center gap-1.5 min-w-0">
-          <span className={`inline-flex items-center gap-1.5 min-w-0 h-8 px-3 rounded-full ${glass} text-white/70 font-body text-[10.5px]`} title={status} aria-live="polite">
-            <span className="w-1.5 h-1.5 rounded-full bg-[hsl(354_60%_66%)] animate-pulse shrink-0" />
-            {!narrow && <span className="truncate max-w-[9rem]">{status}</span>}
-            <span className="tabular-nums text-white/50">{elapsed}s</span>
-          </span>
+        <div className="flex items-center gap-1.5 min-w-0 pointer-events-auto">
+          {status !== undefined && (
+            <span className={`inline-flex items-center gap-1.5 min-w-0 h-8 px-3 rounded-full ${glass} text-white/70 font-body text-[10.5px] pointer-events-none`} title={status} aria-live="polite">
+              <span className="w-1.5 h-1.5 rounded-full bg-[hsl(354_60%_66%)] animate-pulse shrink-0" />
+              {!narrow && <span className="truncate max-w-[9rem]">{status}</span>}
+              {elapsed !== undefined && <span className="tabular-nums text-white/50">{elapsed}s</span>}
+            </span>
+          )}
           {(phase === 'run' || phase === 'paused') && (
             <button type="button" onClick={togglePause} className={iconBtn}
               title={phase === 'paused' ? (es ? 'Seguir' : 'Resume') : (es ? 'Pausa' : 'Pause')}
@@ -889,75 +1016,58 @@ const OrugaGame = ({ aspect, es, status, elapsed, initialDir, onClose }: OrugaPr
               {phase === 'paused' ? <Play className="w-3.5 h-3.5 translate-x-[1px]" /> : <Pause className="w-3.5 h-3.5" />}
             </button>
           )}
-          <button type="button" onClick={onClose} className={iconBtn}
-            title={es ? 'Cerrar juego' : 'Close game'} aria-label={es ? 'Cerrar juego' : 'Close game'}>
-            <X className="w-3.5 h-3.5" />
-          </button>
+          {onClose && (
+            <button type="button" onClick={(e) => { e.stopPropagation(); onClose(); }} className={iconBtn}
+              title={es ? 'Cerrar juego' : 'Close game'} aria-label={es ? 'Cerrar juego' : 'Close game'}>
+              <X className="w-3.5 h-3.5" />
+            </button>
+          )}
         </div>
       </div>
 
-      {/* Board */}
-      <div className="relative flex-1 min-h-0 mt-1.5">
-        <canvas ref={canvasRef} className="absolute inset-0 w-full h-full block" aria-label={es ? 'Juego de la oruga' : 'Caterpillar game'} />
+      {phase === 'ready' && (
+        <div className="absolute inset-x-0 bottom-[10%] flex flex-col items-center text-center pointer-events-none animate-in fade-in slide-in-from-bottom-2 duration-500">
+          <p className="font-display italic text-[19px] text-[hsl(30_40%_94%)] drop-shadow-[0_1px_8px_rgba(0,0,0,0.6)]">
+            {es ? 'La oruga tiene hambre' : 'The caterpillar is hungry'}
+          </p>
+          <p className="mt-1 font-body text-[11.5px] tracking-wide text-white/55">
+            {touch ? (es ? 'Desliza para moverla' : 'Swipe to move it') : (es ? 'Flechas o WASD para moverla' : 'Arrows or WASD to move it')}
+          </p>
+        </div>
+      )}
 
-        {phase === 'ready' && (
-          <div className="absolute inset-x-0 bottom-[9%] flex flex-col items-center text-center pointer-events-none animate-in fade-in slide-in-from-bottom-1 duration-500">
-            <p className="font-display italic text-[19px] text-[hsl(30_40%_94%)] drop-shadow-[0_1px_8px_rgba(0,0,0,0.6)]">
-              {es ? 'La oruga tiene hambre' : 'The caterpillar is hungry'}
-            </p>
-            <p className="mt-1 font-body text-[11.5px] tracking-wide text-white/55">
-              {touch ? (es ? 'Desliza para moverla' : 'Swipe to move it') : (es ? 'Flechas o WASD para moverla' : 'Arrows or WASD to move it')}
-            </p>
-          </div>
-        )}
+      {phase === 'paused' && (
+        <div className={`${veil} bg-[rgba(14,5,8,0.5)] backdrop-blur-[2px] animate-in fade-in duration-200`}>
+          <p className="font-display italic text-[20px] text-[hsl(30_40%_95%)]">{es ? 'En pausa' : 'Paused'}</p>
+          <p className="mt-1 font-body text-[10.5px] tracking-wide text-white/50">
+            {touch ? (es ? 'Toca para seguir' : 'Tap to resume') : (es ? 'Espacio para seguir' : 'Space to resume')}
+          </p>
+        </div>
+      )}
 
-        {phase === 'paused' && (
-          <div className="absolute inset-0 flex flex-col items-center justify-center text-center rounded-[14px] bg-[rgba(14,5,8,0.5)] backdrop-blur-[2px] animate-in fade-in duration-200">
-            <p className="font-display italic text-[20px] text-[hsl(30_40%_95%)]">{es ? 'En pausa' : 'Paused'}</p>
-            <p className="mt-1 font-body text-[10.5px] tracking-wide text-white/50">
-              {touch ? (es ? 'Toca para seguir' : 'Tap to resume') : (es ? 'Espacio para seguir' : 'Space to resume')}
-            </p>
-          </div>
-        )}
-
-        {phase === 'over' && (
-          <div className="absolute inset-0 flex flex-col items-center justify-center text-center px-4 rounded-[14px] bg-[rgba(14,5,8,0.6)] backdrop-blur-[2px] animate-in fade-in zoom-in-95 duration-300 delay-200 fill-mode-both">
-            <p className="font-body text-[9.5px] uppercase tracking-[0.24em] text-white/45">{causeText}</p>
-            <p className="mt-2 font-display text-[48px] leading-none text-[hsl(30_45%_95%)] tabular-nums">{score}</p>
-            <p className="mt-2 font-body text-[11px] text-white/50">
-              {record
-                ? <span className="text-[hsl(32_75%_72%)]">{es ? 'Nuevo récord' : 'New best'}</span>
-                : <>{es ? 'Récord' : 'Best'} <span className="text-white/75 tabular-nums">{best}</span></>}
-            </p>
-            <button
-              type="button"
-              onClick={restart}
-              className="mt-4 inline-flex items-center gap-1.5 h-8 px-4 rounded-full bg-[hsl(354_55%_52%)] hover:bg-[hsl(354_55%_47%)] text-white font-body text-[12px] font-medium shadow-[0_8px_24px_-8px_hsl(354_60%_35%/0.9)] transition active:scale-[0.97]"
-            >
-              <RotateCcw className="w-3.5 h-3.5" />
-              {es ? 'Otra vez' : 'Play again'}
-            </button>
-            {!touch && <p className="mt-2 font-body text-[10px] text-white/35">{es ? 'o pulsa espacio' : 'or press space'}</p>}
-          </div>
-        )}
-      </div>
+      {phase === 'over' && (
+        <div className={`${veil} bg-[rgba(14,5,8,0.5)] backdrop-blur-[1.5px] animate-in fade-in zoom-in-95 duration-300 delay-700 fill-mode-both`}>
+          <p className="font-body text-[9.5px] uppercase tracking-[0.24em] text-white/45">{causeText}</p>
+          <p className="mt-2 font-display text-[48px] leading-none text-[hsl(30_45%_95%)] tabular-nums">{score}</p>
+          <p className="mt-2 font-body text-[11px] text-white/50">
+            {record
+              ? <span className="text-[hsl(32_75%_72%)]">{es ? 'Nuevo récord' : 'New best'}</span>
+              : <>{es ? 'Récord' : 'Best'} <span className="text-white/75 tabular-nums">{best}</span></>}
+          </p>
+          <button
+            type="button"
+            onClick={(e) => { e.stopPropagation(); restart(); }}
+            className="mt-4 inline-flex items-center gap-1.5 h-8 px-4 rounded-full bg-[hsl(354_55%_52%)] hover:bg-[hsl(354_55%_47%)] text-white font-body text-[12px] font-medium shadow-[0_8px_24px_-8px_hsl(354_60%_35%/0.9)] transition active:scale-[0.97]"
+          >
+            <RotateCcw className="w-3.5 h-3.5" />
+            {es ? 'Otra vez' : 'Play again'}
+          </button>
+          {!touch && <p className="mt-2 font-body text-[10px] text-white/35">{es ? 'o pulsa espacio' : 'or press space'}</p>}
+        </div>
+      )}
     </div>
   );
 };
-
-/** Small hand-drawn caterpillar for the button that opens the game. */
-const CaterpillarGlyph = ({ className = '' }: { className?: string }) => (
-  <svg viewBox="0 0 32 16" className={className} aria-hidden="true">
-    <circle cx="4.6" cy="10.6" r="2.9" fill="hsl(354 48% 46%)" />
-    <circle cx="9.8" cy="9.6" r="3.5" fill="hsl(354 58% 66%)" />
-    <circle cx="15.6" cy="10.2" r="3.6" fill="hsl(354 48% 50%)" />
-    <circle cx="22.4" cy="8.8" r="4.4" fill="hsl(28 60% 93%)" />
-    <circle cx="24.1" cy="8.1" r="0.95" fill="rgb(36 11 16)" />
-    <path d="M21.2 4.8 Q21.6 1.9 24.2 1.5 M23.6 5 Q25 2.6 27.6 3" stroke="hsl(28 25% 72%)" strokeWidth="0.9" fill="none" strokeLinecap="round" />
-    <circle cx="24.4" cy="1.5" r="1.05" fill="hsl(354 58% 66%)" />
-    <circle cx="27.8" cy="3" r="1.05" fill="hsl(354 58% 66%)" />
-  </svg>
-);
 
 interface ImageForgeProps {
   aspect?: string;
@@ -1009,11 +1119,14 @@ const ImageForge = ({ aspect = '1:1', started, label, language = 'es', kind = 'i
   );
 
   const close = useCallback(() => { firstDir.current = undefined; setPlaying(false); }, []);
+  // Easter egg: nothing says so, but tapping the frame opens the game over the whole image.
+  const open = () => { if (!playing) { firstDir.current = undefined; setPlaying(true); } };
 
   return (
     <div
-      className={`relative overflow-hidden rounded-2xl deiza-border deiza-shadow-lg select-none transition-[width] duration-500 ease-[cubic-bezier(.2,.8,.2,1)] motion-reduce:transition-none ${className}`}
-      style={{ ...(playing ? playBoxStyle(aspect) : imageBoxStyle(aspect)), background: PARTICLE_GROUND }}
+      className={`relative overflow-hidden rounded-2xl deiza-border deiza-shadow-lg select-none ${className}`}
+      style={{ ...imageBoxStyle(aspect), background: PARTICLE_GROUND }}
+      onClick={open}
       role="region"
       aria-label={es ? `Generando ${kind === 'video' ? 'un vídeo' : 'una imagen'} ${aspect}` : `Generating a ${aspect} ${kind}`}
     >
@@ -1023,21 +1136,11 @@ const ImageForge = ({ aspect = '1:1', started, label, language = 'es', kind = 'i
           <span className="absolute top-3 right-3 font-body text-[10px] tracking-[0.18em] tabular-nums text-[hsl(30_30%_96%/.72)] mix-blend-difference" aria-hidden="true">
             {aspect}
           </span>
-          <div className="absolute top-3 left-3 z-10">
-            <button
-              type="button"
-              onClick={() => { firstDir.current = undefined; setPlaying(true); }}
-              className="group inline-flex items-center gap-2 h-8 pl-2.5 pr-3.5 rounded-full bg-[rgba(18,7,11,0.55)] hover:bg-[rgba(18,7,11,0.78)] backdrop-blur-md border border-white/[0.1] hover:border-white/[0.18] text-[hsl(30_40%_94%)] font-body text-[11.5px] font-medium shadow-[0_4px_16px_-6px_rgba(0,0,0,0.6)] transition active:scale-[0.97]"
-            >
-              <CaterpillarGlyph className="w-[26px] h-[13px] transition-transform duration-300 group-hover:translate-x-[2px]" />
-              <span>{es ? 'Jugar a la oruga' : 'Play caterpillar'}</span>
-            </button>
-          </div>
         </>
       )}
 
       {playing && (
-        <OrugaGame aspect={aspect} es={es} status={step} elapsed={elapsed} initialDir={firstDir.current} onClose={close} />
+        <OrugaGame ratio={aspectValue(aspect)} es={es} status={step} elapsed={elapsed} initialDir={firstDir.current} onClose={close} />
       )}
 
       {!playing && <div className="absolute left-3 right-3 bottom-3 z-20 flex items-center gap-2 pointer-events-none" aria-live="polite">
