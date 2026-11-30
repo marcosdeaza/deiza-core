@@ -1,7 +1,8 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import type { CSSProperties, PointerEvent as ReactPointerEvent } from 'react';
-import { Pause, Play, RotateCcw, X } from 'lucide-react';
+import { Pause, Play, RotateCcw, Volume2, VolumeX, X } from 'lucide-react';
 import RoseParticles from './RoseParticles';
+import { isOrugaMuted, orugaSound, setOrugaMuted, unlockOrugaSound } from '@/lib/orugaSound';
 
 /**
  * image forge v2 + la oruga — the frame of an image or video that Deiza is making.
@@ -241,6 +242,11 @@ export const OrugaGame = ({ ratio, cells = 144, es, status, elapsed, initialDir,
   const [record, setRecord] = useState(false);
   const [cause, setCause] = useState<'wall' | 'self' | null>(null);
   const [narrow, setNarrow] = useState(false);
+  const [tiny, setTiny] = useState(false);
+  const [muted, setMuted] = useState(isOrugaMuted);
+  const toggleMute = useCallback(() => {
+    setMuted(m => { setOrugaMuted(!m); if (m) unlockOrugaSound(); return !m; });
+  }, []);
 
   const setPhase = useCallback((p: Phase) => {
     gameRef.current.phase = p;
@@ -270,6 +276,7 @@ export const OrugaGame = ({ ratio, cells = 144, es, status, elapsed, initialDir,
       // First step comes quickly so the key feels answered.
       g.lastStep = g.clock - g.stepMs * 0.65;
       setPhase('run');
+      orugaSound.start();
       return;
     }
     if (g.phase === 'paused') setPhase('run');
@@ -297,6 +304,8 @@ export const OrugaGame = ({ ratio, cells = 144, es, status, elapsed, initialDir,
       if (isTyping(e.target) || e.metaKey || e.ctrlKey || e.altKey) return;
       const k = e.key.toLowerCase();
       const g = gameRef.current;
+      unlockOrugaSound();
+      if (k === 'm') { e.preventDefault(); toggleMute(); return; }
       if (KEY_DIR[k]) { e.preventDefault(); steer(KEY_DIR[k]); return; }
       if (k === ' ' || k === 'enter' || k === 'p') {
         e.preventDefault();
@@ -312,7 +321,7 @@ export const OrugaGame = ({ ratio, cells = 144, es, status, elapsed, initialDir,
     };
     window.addEventListener('keydown', onKey, { passive: false });
     return () => window.removeEventListener('keydown', onKey);
-  }, [steer, restart, togglePause, onClose]);
+  }, [steer, restart, togglePause, onClose, toggleMute]);
 
   // Pause when the tab goes to the background.
   useEffect(() => {
@@ -332,6 +341,7 @@ export const OrugaGame = ({ ratio, cells = 144, es, status, elapsed, initialDir,
       const h = Math.max(80, Math.round(rect.height));
       sizeRef.current = { w, h, dpr };
       setNarrow(w < 400);
+      setTiny(w < 300);
       canvas.width = Math.round(w * dpr);
       canvas.height = Math.round(h * dpr);
     };
@@ -370,6 +380,7 @@ export const OrugaGame = ({ ratio, cells = 144, es, status, elapsed, initialDir,
         g.prev = g.body.map(p => ({ ...p }));
         g.cause = wall ? 'wall' : 'self';
         g.hitAt = g.real;
+        orugaSound.crash(bestAtStart.current > 0 && g.score > bestAtStart.current);
         setCause(g.cause);
         setPhase('over');
         return;
@@ -407,6 +418,7 @@ export const OrugaGame = ({ ratio, cells = 144, es, status, elapsed, initialDir,
         g.lastEat = g.clock;
         g.chompAt = g.real;
         const points = base * (g.combo >= 3 ? 2 : 1);
+        if (f.bonus) orugaSound.bonus(); else orugaSound.eat(g.combo);
         g.score += points;
         g.digest.push({ tone: f.bonus ? GOLD : f.tone, idx: 0 });
         const c = at(f);
@@ -428,7 +440,7 @@ export const OrugaGame = ({ ratio, cells = 144, es, status, elapsed, initialDir,
         eat(g.food, 1);
         g.eaten++;
         g.food = makeFood(cols, rows, g, false, g.real, g.clock);
-        if (g.eaten % 5 === 0 && !g.bonus) g.bonus = makeFood(cols, rows, g, true, g.real, g.clock);
+        if (g.eaten % 5 === 0 && !g.bonus) { g.bonus = makeFood(cols, rows, g, true, g.real, g.clock); orugaSound.bloom(); }
       } else if (g.bonus && head.x === g.bonus.x && head.y === g.bonus.y) {
         eat(g.bonus, 3);
         g.bonus = null;
@@ -674,6 +686,7 @@ export const OrugaGame = ({ ratio, cells = 144, es, status, elapsed, initialDir,
         while (g.popped < n && t - g.hitAt > 420 + g.popped * 55) {
           const i = n - 1 - g.popped;
           burst(g, pos[i].x, pos[i].y, g.tones[i] ?? ROSE, i === 0 ? 22 : 9, cell);
+          orugaSound.pop(g.popped);
           g.popped++;
         }
       }
@@ -956,6 +969,7 @@ export const OrugaGame = ({ ratio, cells = 144, es, status, elapsed, initialDir,
 
   // Swipe (touch and mouse drag). Turns as soon as the finger has travelled, no need to lift it.
   const onPointerDown = (e: ReactPointerEvent) => {
+    unlockOrugaSound();
     if ((e.target as HTMLElement).closest('button')) return;
     swipeRef.current = { x: e.clientX, y: e.clientY, id: e.pointerId, moved: false };
   };
@@ -1002,13 +1016,18 @@ export const OrugaGame = ({ ratio, cells = 144, es, status, elapsed, initialDir,
           </span>
         </div>
         <div className="flex items-center gap-1.5 min-w-0 pointer-events-auto">
-          {status !== undefined && (
+          {status !== undefined && !tiny && (
             <span className={`inline-flex items-center gap-1.5 min-w-0 h-8 px-3 rounded-full ${glass} text-white/70 font-body text-[10.5px] pointer-events-none`} title={status} aria-live="polite">
               <span className="w-1.5 h-1.5 rounded-full bg-[hsl(354_60%_66%)] animate-pulse shrink-0" />
               {!narrow && <span className="truncate max-w-[9rem]">{status}</span>}
               {elapsed !== undefined && <span className="tabular-nums text-white/50">{elapsed}s</span>}
             </span>
           )}
+          <button type="button" onClick={(e) => { e.stopPropagation(); toggleMute(); }} className={iconBtn}
+            title={muted ? (es ? 'Activar sonido (M)' : 'Sound on (M)') : (es ? 'Silenciar (M)' : 'Mute (M)')}
+            aria-label={muted ? (es ? 'Activar sonido' : 'Sound on') : (es ? 'Silenciar' : 'Mute')} aria-pressed={muted}>
+            {muted ? <VolumeX className="w-3.5 h-3.5" /> : <Volume2 className="w-3.5 h-3.5" />}
+          </button>
           {(phase === 'run' || phase === 'paused') && (
             <button type="button" onClick={togglePause} className={iconBtn}
               title={phase === 'paused' ? (es ? 'Seguir' : 'Resume') : (es ? 'Pausa' : 'Pause')}
@@ -1105,6 +1124,7 @@ const ImageForge = ({ aspect = '1:1', started, label, language = 'es', kind = 'i
       const d = ARROW_DIR[e.key];
       if (!d) return;
       e.preventDefault();
+      unlockOrugaSound();
       firstDir.current = d;
       setPlaying(true);
     };
@@ -1120,7 +1140,7 @@ const ImageForge = ({ aspect = '1:1', started, label, language = 'es', kind = 'i
 
   const close = useCallback(() => { firstDir.current = undefined; setPlaying(false); }, []);
   // Easter egg: nothing says so, but tapping the frame opens the game over the whole image.
-  const open = () => { if (!playing) { firstDir.current = undefined; setPlaying(true); } };
+  const open = () => { if (!playing) { unlockOrugaSound(); firstDir.current = undefined; setPlaying(true); } };
 
   return (
     <div
