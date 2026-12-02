@@ -552,6 +552,8 @@ def _apply_effort(engine, effort):
     if engine and engine.get('transport') == 'native_converse':
         from gas55 import apply_gas55_effort
         return apply_gas55_effort(engine, effort)
+    if engine and engine.get('plasma_deep') and effort in ('high', 'max'):
+        engine = engine['plasma_deep']   # plasma speed v1: the user asked for depth: the Plasma engine
     if not engine or effort not in ('low', 'high', 'max') or engine.get('effort') is None:
         return engine
     engine = dict(engine)
@@ -652,6 +654,7 @@ class ModelService:
             'liquid55': ('pro', _m('liquid')),   # Liquid 5.5 — previous generation in 'more models' (liquid 6 v1)
             'free51': ('pro', _m('liquid')),     # plans v4: Free mode (Liquid 5.1 on the K2.5 engine)
             'solid5': ('ultra', _m('solid')),   # Solid 5 — previous generation (K2.5 engine once Solid 5.5 is live)
+            'plasma': ('pro', _m('liquid')),     # plasma 1.0 v1: Plasma 1.0, between Liquid and Solid (own engine, own multiplier)
         }
 
         # Per-model generation configs
@@ -3399,6 +3402,27 @@ GENERATION RULES:
         k3 = ({'url': os.getenv('SOLID_API_URL', ''),
                'key': os.getenv('SOLID_API_KEY', ''), 'model': os.getenv('CODE_MODEL_SOLID', ''),
                'vision': True} if os.getenv('SOLID_API_KEY') else None)
+        # plasma 1.0 v1: Plasma 1.0 on its own engine (API 2). It takes no images: a turn with an image is answered
+        # by the K3.1 twin under the Plasma name. Slow or down -> the Liquid 6 engine as Plasma, then K2.5.
+        from plasma_launch import plasma_enabled, plasma_engine, is_plasma_variant, PLASMA_NAME, PLASMA_CONTEXT
+        if is_plasma_variant(variant) and plasma_enabled():
+            _pl_k25 = (dict(k25, name=PLASMA_NAME, effort=adaptive, read_timeout=120, fallback=dict(gpt120) if gpt120 else None)
+                       if k25 else (dict(gpt120, name=PLASMA_NAME) if gpt120 else None))
+            _pl_twin = (dict(k3, name=PLASMA_NAME, model=os.getenv('CODE_MODEL_SOLID', ''), effort=adaptive,
+                             context_window=256000, read_timeout=180, fallback=_pl_k25) if k3 else _pl_k25)
+            if self._turn_has_image(contents) and k3:
+                return dict(k3, name=PLASMA_NAME, model=os.getenv('SOLID55_MODEL', '').strip() or '',
+                            effort=adaptive, context_window=PLASMA_CONTEXT, read_timeout=240, fallback=_pl_twin)
+            _pl = plasma_engine(adaptive, fallback=_pl_twin)
+            if _pl and k3:
+                # plasma speed v1: every turn starts on the fast engine (first word in ~1-2 s, real streaming) under the
+                # Plasma name. The Plasma engine reasons 1-5k hidden tokens (15-20 s) before its first word, so it only
+                # runs when the user asks for depth (high/max effort, switched in _apply_effort).
+                return dict(_pl_twin, plasma_deep=_pl)
+            if _pl:
+                return _pl
+            if _pl_twin:
+                return _pl_twin
         if variant == 'free51' and k25:
             # plans v4: Free mode — Liquid 5.1 on the K2.5 engine, answered by Gas if it is saturated
             return dict(k25, name='Liquid 5.1', effort=('low' if adaptive == 'low' else 'medium'),
@@ -3560,6 +3584,9 @@ GENERATION RULES:
                 if use_web:
                     body['tools'] = tools
                     body['tool_choice'] = 'none'
+            if engine.get('effort_param') == 'reasoning_config':
+                from plasma_launch import native_effort
+                native_effort(body)
             resp = None
             attempts = 2 if engine.get('fallback') else 3
             _round_t0 = time.monotonic()
@@ -3873,12 +3900,19 @@ GENERATION RULES:
         from liquid6_launch import liquid_generation, liquid6_enabled
         if model_key in ('liquid', 'pro') and liquid_generation(model_key, variant):
             tier_name = 'Deiza Liquid ' + liquid_generation(model_key, variant)
+        if variant == 'plasma':
+            # plasma 1.0 v1
+            tier_name, tier_desc = 'Deiza Plasma 1.0', ('eficiencia extrema entre Liquid y Solid: trabajo largo y cuidado en escritura, '
+                                                        'diseño y código, con ventana de 1M tokens')
         family = tier_name.replace('Deiza ', '').split(' ')[0]
         _range = ('La gama actual de Deiza es: GAS 5.5, Liquid 6 (y Liquid 5.5, generacion anterior) y Solid 5.5, el modelo mas capaz de Deiza (Solid 5 sigue disponible como generacion anterior).'
                   if liquid6_enabled() else
                   'La gama actual de Deiza es: Gas 4.5, Liquid 5.5 (y Liquid 5.1 / 4.5, generaciones anteriores) y Solid 5.5, el modelo mas capaz de Deiza (Solid 5 sigue disponible como generacion anterior).'
                   if solid55_enabled() else
                   'La gama actual de Deiza es: Gas 4.5, Liquid 5.1 (y Liquid 4.5, generacion anterior) y Solid 5, el modelo mas capaz de Deiza.')
+        from plasma_launch import plasma_enabled as _plasma_on
+        if _plasma_on():
+            _range += ' Plasma 1.0, entre Liquid y Solid, es el modelo de eficiencia extrema.'
         system_prompt += '' if (_v2 or is_gas55(model_key, variant)) else (f'\n\n---\n**Modelo activo:** Actualmente estas ejecutandote como **{tier_name}**, '
                           f'especializado en {tier_desc}. REGLA DE IDENTIDAD: eres {tier_name} (familia {family}). '
                           f'JAMAS digas que eres otro nivel o version. Cuando te pregunten que modelo eres, responde: '

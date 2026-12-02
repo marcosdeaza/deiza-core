@@ -2,11 +2,11 @@ import { useState, useRef, useEffect, useLayoutEffect } from 'react';
 import { motion, AnimatePresence } from 'framer-motion';
 import { ChevronDown, Lock, Check } from 'lucide-react';
 import { useLanguage } from '@/contexts/LanguageContext';
-import { solid5LaunchActive, liquid55Live, liquid55NewActive, useLiquid55Live, solid55Live, solid55NewActive, useSolid55Live, liquid6Live, liquid6NewActive, useLiquid6Live } from '@/lib/launch';
+import { solid5LaunchActive, liquid55Live, liquid55NewActive, useLiquid55Live, solid55Live, solid55NewActive, useSolid55Live, liquid6Live, liquid6NewActive, useLiquid6Live, plasmaLive, plasmaNewActive } from '@/lib/launch';
 import { gas55Live, gas55Ready, gas55NewActive, useGas55Live } from '@/lib/gas55Launch';
 import { haptic } from '@/lib/native';
 
-export type ModelKey = 'gas' | 'gas45' | 'liquid' | 'solid' | 'liquid51' | 'solid5' | 'fast' | 'pro' | 'ultra';
+export type ModelKey = 'gas' | 'gas45' | 'liquid' | 'plasma' | 'solid' | 'liquid51' | 'solid5' | 'fast' | 'pro' | 'ultra';
 /** deiza auto v1: how hard the model thinks (medium = Deiza decides per question) */
 export type Effort = 'low' | 'medium' | 'high' | 'max';
 export const EFFORTS: Effort[] = ['low', 'medium', 'high', 'max'];
@@ -22,7 +22,7 @@ interface ModelSelectorProps {
   align?: 'left' | 'right';
 }
 
-type Family = 'gas' | 'liquid' | 'solid';
+type Family = 'gas' | 'liquid' | 'plasma' | 'solid';
 
 interface ModelMeta {
   key: ModelKey;
@@ -46,6 +46,9 @@ export const getModels = (): ModelMeta[] => [
     isNew: liquid6Live() || liquid55Live(),
     plans: ['free', 'prueba', 'friend', 'signet', 'ultra', 'team', 'company'],
   },
+  // plasma 1.0 v1: between Liquid and Solid
+  ...(plasmaLive() ? [{ key: 'plasma' as ModelKey, family: 'plasma' as Family, name: 'Plasma', version: '1.0', isNew: true,
+    plans: ['prueba', 'friend', 'signet', 'ultra', 'team', 'company'] as readonly string[] }] : []),
   {
     key: 'solid', family: 'solid', name: 'Solid', version: solid55Live() ? '5.5' : '5',
     plans: ['friend', 'signet', 'ultra', 'team', 'company'],
@@ -66,6 +69,7 @@ export const resolveModel = (m: ModelKey): ModelMeta =>
 const FAMILY_DOT: Record<Family, string> = {
   gas: 'bg-amber-400/90',
   liquid: 'bg-primary',
+  plasma: 'bg-rose-400/90',
   solid: 'bg-violet-400/90',
 };
 
@@ -96,7 +100,7 @@ const ModelRow = ({ m, selected, hasAccess, t, onSelect }: RowProps) => (
         <span className={`font-body text-[13px] font-semibold ${selected ? 'text-foreground' : 'text-foreground/85'}`}>
           {m.name} <span className="font-medium text-foreground/60">{m.version}</span>
         </span>
-        {m.isNew && (m.key === 'gas' ? gas55NewActive() : m.key === 'liquid' ? (liquid6Live() ? liquid6NewActive() : liquid55NewActive()) : solid55Live() ? solid55NewActive() : solid5LaunchActive()) && (
+        {m.isNew && (m.key === 'plasma' ? plasmaNewActive() : m.key === 'gas' ? gas55NewActive() : m.key === 'liquid' ? (liquid6Live() ? liquid6NewActive() : liquid55NewActive()) : solid55Live() ? solid55NewActive() : solid5LaunchActive()) && (
           <span className="font-body text-[9px] font-semibold uppercase tracking-[0.12em] text-primary/80 border border-primary/30 rounded-full px-1.5 py-[1px] leading-none">
             {t('model.new')}
           </span>

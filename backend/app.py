@@ -1025,6 +1025,15 @@ def send_message_stream():
     model_variant = (data.get('model_variant') or '').strip()[:24] or None
     if str(data.get('model', '')).lower() in ('gas-4.5', 'deiza-gas-4.5'):
         model_variant = 'gas45'
+    # plasma 1.0 v1: 'plasma' (or a Plasma id as the model) is the Liquid tier with the Plasma variant
+    from plasma_launch import plasma_enabled as _plasma_on, is_plasma_id as _is_plasma_id
+    if _is_plasma_id(str(data.get('model', ''))):
+        model, model_variant = 'pro', 'plasma'
+    if model_variant == 'plasma':
+        if not _plasma_on():
+            model_variant = None
+        else:
+            model = 'pro'
     if (str(data.get('model', '')).lower() in ('gas-5.5', 'deiza-gas-5.5') or model_variant == 'gas55') and not gas55_enabled():
         return jsonify({'error': 'model_not_found'}), 404
     chain_fallback = data.get('chain_fallback', True) is not False
@@ -2895,6 +2904,16 @@ def public_api_models():
     else:
         models.append(dict(l6, default=False, aliases=[], status='upcoming', available=False, available_at=_l6_at(),
                            description='Coming Friday 13 November 2026 at 00:00 Europe/Madrid. Not available before launch.'))
+    # plasma 1.0 v1
+    from plasma_launch import plasma_enabled as _pl_on
+    if _pl_on():
+        models.insert(1, {'id': 'deiza-plasma-1.0', 'name': 'Deiza Plasma 1.0', 'default': False,
+                          'description': 'Extreme efficiency between Liquid and Solid: a 1M-token window, tools and careful work on writing, design and code.',
+                          'context_window': 1048576, 'max_output_tokens': 32000, 'vision': True, 'tools': True,
+                          'reasoning_effort': True, 'reasoning_effort_levels': ['low', 'medium', 'high', 'ultra', 'max'],
+                          'default_reasoning_effort': 'medium',
+                          'aliases': ['deiza-plasma', 'plasma', 'deiza-plasma-1', 'plasma-1', 'plasma-1.0'],
+                          'status': 'active', 'available': True, 'deprecated': False})
     return models
 
 
@@ -2991,9 +3010,20 @@ def code_models():
         if public['id'] in ('deiza-gas-5.5', 'deiza-gas-4.5'):
             catalog['models'].append(dict(public, tag=public['name'].replace('Deiza ', ''),
                                           tier='fast', provider='deizalab'))
-        if public['id'] in ('deiza-liquid-6', 'deiza-liquid-5.5', 'deiza-solid-5.5', 'deiza-solid-5'):
+        if public['id'] in ('deiza-liquid-6', 'deiza-liquid-5.5', 'deiza-solid-5.5', 'deiza-solid-5', 'deiza-plasma-1.0'):
             catalog['models'].append(dict(public, tag=public['name'].replace('Deiza ', ''),
                                           tier='ultra' if 'solid' in public['id'] else 'code', provider='deizalab'))
+    # plasma 1.0 v1: the generic Plasma entry, right after Liquid
+    from plasma_launch import plasma_enabled as _pl_on2
+    if _pl_on2():
+        _li = next((i for i, m in enumerate(catalog['models']) if m.get('id') == 'deiza-liquid'), 0) + 1
+        catalog['models'].insert(_li, {
+            'id': 'deiza-plasma', 'name': 'Deiza Plasma 1.0', 'tag': 'Plasma 1.0', 'alias_of': 'deiza-plasma-1.0',
+            'badge': '1M tokens · Eficiencia extrema', 'tier': 'code', 'default': False, 'provider': 'deizalab',
+            'description': 'Entre Liquid y Solid: eficiencia extrema, ventana de 1M tokens y oficio en código, escritura y diseño. Para sesiones largas sin gastar cuota de más.',
+            'context_window': 1048576, 'features': ['autonomous_coding', '1M_context', 'surgical_diffs', 'tools', 'streaming'],
+            'reasoning_effort': True, 'reasoning_effort_levels': ['low', 'medium', 'high', 'ultra', 'max'],
+            'status': 'active', 'available': True, 'deprecated': False})
     resp.set_data(app.json.dumps(catalog))
     resp.headers['Access-Control-Allow-Origin'] = '*'
     resp.headers['Cache-Control'] = 'public, max-age=30'
@@ -3161,10 +3191,14 @@ _CODE_L6_FIRST_OUTPUT = {'low': 20.0, 'medium': 35.0, 'high': 55.0}
 # K3 streams its reasoning and starts fast: the client's effort is passed as is (medium when unset).
 _CODE_L6_EFFORT = {'low': 'low', 'medium': 'medium', 'high': 'high', 'ultra': 'high', 'max': 'high'}
 _CODE_L6_COOLDOWN = {'until': 0.0}
+_CODE_PL_COOLDOWN = {'until': 0.0}   # plasma speed v1
 
 
 def _code_upstream(model):
     """(url, key) of the endpoint that serves an upstream model."""
+    from plasma_launch import plasma_model, plasma_url_key
+    if model == plasma_model():
+        return plasma_url_key()
     _l6e = _code_liquid6_engine()
     if _l6e and model == _l6e['model']:
         return _l6e['url'], _l6e['key']
@@ -3344,6 +3378,9 @@ def _code_ctx_window(model):
         # liquid 6 k3 v1: announced with 256K, but K3 takes 1,048,576. Until 13-nov the CLI 2.5.10 and desktop
         # 1.2.12 still treat 'deiza-liquid' as Liquid 5.5 (1M), so Code keeps the engine's real window.
         return 1048576
+    from plasma_launch import plasma_model as _pl_model
+    if model == _pl_model():
+        return 1048576   # plasma 1.0 v1
     return {
         SOLID5_MODEL: 1048576,
         SOLID55_MODEL: 1048576,
@@ -3438,6 +3475,9 @@ def _code_usage_comment(user_id):
 
 def code_model_mapping(model):
     from solid55_launch import solid55_enabled
+    from plasma_launch import plasma_enabled, is_plasma_id, plasma_model
+    if is_plasma_id(model):
+        return (plasma_model(), 'code') if plasma_enabled() else None   # plasma 1.0 v1
     if model in ('deiza-solid-5.5', 'solid-5.5'):
         return (SOLID55_MODEL, 'ultra') if solid55_enabled() else None
     if model in ('deiza-solid-5', 'solid-5') and solid55_enabled() and CODE_MODEL_LIQUID:
@@ -3481,6 +3521,8 @@ def _omniscient_completions(user_id, data, stream, model_id, created, upstream_m
     _l6_live = _liquid and _l6_live_fn()
     _liquid6 = _l6_live and (model_id in _CODE_L6_IDS or model_id in _CODE_LIQUID_ALIASES)
     _l6_request = _liquid6 and _is_liquid6_upstream(upstream_model)
+    from plasma_launch import plasma_model as _pl_mod, PLASMA_CODE_FIRST_OUTPUT as _PL_CODE_FO, PLASMA_CODE_COOLDOWN as _PL_CODE_CD
+    _pl_request = bool(upstream_model) and upstream_model == _pl_mod()
     if _l6_live:
         _liquid55 = False
     # identity guard v1: one strong identity rule for every Deiza model in Code; the output guard below rewrites
@@ -3505,6 +3547,21 @@ def _omniscient_completions(user_id, data, stream, model_id, created, upstream_m
                  'falle antes de dar el trabajo por terminado y di con claridad qué has verificado y qué no.') if _solid55 else ''
         messages.insert(0, {'role': 'system', 'content':
             _identity_rule(_identity) + _work + ' Continúa con las instrucciones de la tarea.'})
+    from plasma_launch import is_plasma_id as _is_pl, messages_have_image as _pl_images
+    if _is_pl(model_id):
+        # plasma 1.0 v1: Plasma in Code. Its engine takes no images: a turn that carries one runs on K3.1 as Plasma.
+        _identity = 'Deiza Plasma 1.0'
+        messages.insert(0, {'role': 'system', 'content':
+            _identity_rule(_identity) + ' En Deiza Code eres el modelo de eficiencia extrema, entre Liquid y Solid: '
+            'trabajas sesiones largas con cuidado y sin derrochar, lees el código antes de tocarlo, haces cambios precisos, '
+            'verificas con pruebas o el build cuando puedas y dices con claridad qué has comprobado y qué no.'
+            ' Continúa con las instrucciones de la tarea.'})
+        if _pl_images(messages):
+            upstream_model = SOLID55_MODEL
+        elif str(data.get('reasoning_effort') or data.get('effort') or '').strip().lower() not in ('high', 'ultra', 'max'):
+            # plasma speed v1: everyday rounds run on the fast engine as Plasma; high/ultra/max effort uses the Plasma engine
+            upstream_model = SOLID5_MODEL
+        _pl_request = upstream_model == _pl_mod()
     from conversation_context import CONTINUITY_DIRECTIVE, reasoning_key
     for m in messages:
         if m.get('role') == 'system' and isinstance(m.get('content'), str):
@@ -3575,6 +3632,9 @@ def _omniscient_completions(user_id, data, stream, model_id, created, upstream_m
         'temperature': max(0.0, min(temperature, 1.5)),
         'stream': bool(stream),
     }
+    from plasma_launch import plasma_model as _pl_m3
+    if payload['model'] == _pl_m3():
+        payload['temperature'] = 1   # plasma 1.0 v1: the Plasma engine only accepts temperature 1
     if stream:
         payload['stream_options'] = {'include_usage': True}
     # reasoning effort (desktop Code picker). Gas always thinks briefly: speed is its whole point.
@@ -3688,6 +3748,12 @@ def _omniscient_completions(user_id, data, stream, model_id, created, upstream_m
         if _solid_orig and payload['model'] == orig_model and now < _solid_cooldown_until:
             payload['model'] = CODE_MODEL_LIQUID if _liquid55 else SOLID5_FALLBACK_MODEL
 
+        try:
+            _pl_on = _pl_request
+        except NameError:
+            _pl_on = False
+        if _pl_on and payload['model'] == orig_model and now < _CODE_PL_COOLDOWN['until']:
+            payload['model'] = SOLID5_MODEL   # plasma speed v1: the Plasma engine was slow a moment ago
         if _l6_request and payload['model'] == orig_model and now < _CODE_L6_COOLDOWN['until']:
             payload['model'] = SOLID55_MODEL if now >= _solid_cooldown_until else CODE_MODEL_LIQUID
 
@@ -3699,6 +3765,12 @@ def _omniscient_completions(user_id, data, stream, model_id, created, upstream_m
             candidates.append(SOLID55_MODEL)
         if _l6_request and CODE_MODEL_LIQUID not in candidates:
             candidates.append(CODE_MODEL_LIQUID)
+        from plasma_launch import plasma_model as _pl_model2
+        if orig_model == _pl_model2():
+            # plasma 1.0 v1: Plasma falls back to K3 (Liquid 6's engine), then K3.1, then K2.5, answering as Plasma
+            for _pl_fb in (SOLID5_MODEL, SOLID55_MODEL, CODE_MODEL_LIQUID):
+                if _pl_fb and _pl_fb not in candidates:
+                    candidates.append(_pl_fb)
         if _solid_orig and orig_model == SOLID55_MODEL and SOLID5_MODEL not in candidates:
             candidates.append(SOLID5_MODEL)
         if _solid_orig:
@@ -3754,7 +3826,11 @@ def _omniscient_completions(user_id, data, stream, model_id, created, upstream_m
                         from gas55_transport import open_response
                         r = open_response(payload, gas55_engine(payload.get('reasoning_effort'), code=True))
                     else:
-                        r = _rq.post(cand_url, headers=cand_headers, json=payload, stream=bool(stream), timeout=(30, 300))
+                        _send = payload
+                        from plasma_launch import native_effort as _pl_native, plasma_model as _pl_model3
+                        if cand == _pl_model3():
+                            _send = _pl_native(dict(payload))   # plasma speed v1
+                        r = _rq.post(cand_url, headers=cand_headers, json=_send, stream=bool(stream), timeout=(30, 300))
                 except Exception as e:
                     last = ('unreachable', str(e)[:200])
                     logger.warning(f'Code upstream unreachable ({cand} attempt {_attempt + 1}) user={user_id}: {e}')
@@ -3788,6 +3864,8 @@ def _omniscient_completions(user_id, data, stream, model_id, created, upstream_m
                     if _l6_request and cand == orig_model:
                         _CODE_L6_COOLDOWN['until'] = time.time() + 20.0
                         break
+                    if _pl_on and cand == orig_model:
+                        _CODE_PL_COOLDOWN['until'] = time.time() + _PL_CODE_CD
                     if _solid_orig and cand == orig_model:
                         with _SOLID_COOLDOWN_LOCK:
                             _solid_cooldown_until = time.time() + 30.0
@@ -3935,9 +4013,16 @@ def _omniscient_completions(user_id, data, stream, model_id, created, upstream_m
               _id_name = 'Deiza'
           _idg = IdentityGuard(_id_name)
           _guard = None
+          try:
+              _pl_on_gen = _pl_request
+          except NameError:      # harnesses that run this generator on its own
+              _pl_on_gen = False
           if _l6_request and payload['model'] == _requested_engine and not useful:
               from liquid6_launch import FirstOutputGuard
               _guard = FirstOutputGuard(up, _CODE_L6_FIRST_OUTPUT.get(payload.get('reasoning_effort') or 'low', 20.0))
+          elif _pl_on_gen and payload['model'] == _requested_engine and not useful:
+              from liquid6_launch import FirstOutputGuard
+              _guard = FirstOutputGuard(up, _PL_CODE_FO.get(payload.get('reasoning_effort') or 'medium', _PL_CODE_FO['medium']))
           import queue as _code_q
           import threading as _code_thr
           _line_q = _code_q.Queue(maxsize=256)
@@ -4065,7 +4150,10 @@ def _omniscient_completions(user_id, data, stream, model_id, created, upstream_m
               yield 'data: ' + json.dumps({'id': f'chatcmpl-{created}', 'object': 'chat.completion.chunk', 'created': created,
                                            'model': model_id, 'choices': [{'index': 0, 'delta': {'content': _tail},
                                                                           'finish_reason': None}]}) + '\n\n'
-          if _guard and _guard.fired and not useful:
+          if _guard and _guard.fired and not useful and _pl_on_gen:
+              logger.warning(f'Code Plasma no first output in time - the fast engine answers as Plasma user={user_id}')
+              _CODE_PL_COOLDOWN['until'] = time.time() + _PL_CODE_CD
+          elif _guard and _guard.fired and not useful:
               logger.warning(f'Code Liquid 6 no first output in time - handing over to Liquid 5.5 user={user_id}')
               _CODE_L6_COOLDOWN['until'] = time.time() + 20.0
           # code proxy terminal integrity v1: reasoning alone is not a completed answer, and
@@ -4097,7 +4185,11 @@ def _omniscient_completions(user_id, data, stream, model_id, created, upstream_m
               # Advance the same cascade used for HTTP failures before
               # reopening; no text/tool output has reached the client.
               # Liquid 6 first: it shares K3 with the old Solid id but falls back to Liquid 5.5 only.
-              if _l6_request and payload['model'] == _requested_engine:
+              if _pl_on_gen and payload['model'] == _requested_engine:
+                  # plasma speed v1: the fast engine answers the round as Plasma
+                  _CODE_PL_COOLDOWN['until'] = max(_CODE_PL_COOLDOWN['until'], time.time() + _PL_CODE_CD)
+                  payload['model'] = SOLID5_MODEL
+              elif _l6_request and payload['model'] == _requested_engine:
                   _CODE_L6_COOLDOWN['until'] = max(_CODE_L6_COOLDOWN['until'], time.time() + 20.0)
                   payload['model'] = SOLID55_MODEL
               elif _l6_request and payload['model'] == SOLID55_MODEL:

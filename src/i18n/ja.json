@@ -420,6 +420,8 @@
   "model.gas.detail": "その場で直接答えます。素早い質問や軽いタスクに最適。",
   "model.liquid.tag": "バランス型 · エージェント",
   "model.liquid.detail": "ほぼすべてに使えるモデル。速く、多才で、体系的なウェブ検索を備えています。",
+  "model.plasma.tag": "究極の効率 · 1M",
+  "model.plasma.detail": "Liquid と Solid の間：枠を無駄にせず、長く丁寧な仕事を。文章・デザイン・コードを職人技で。",
   "model.solid.tag": "最も高性能 · 緻密",
   "model.solid.detail": "答える前に問題全体を理解します。プログラミング、リサーチ、複雑な分析、アーキテクチャに。",
   "model.liquid45.tag": "前世代",

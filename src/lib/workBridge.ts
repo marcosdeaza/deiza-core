@@ -16,7 +16,7 @@ export interface WorkSendOptions {
 export function workSendOptions(value: unknown): WorkSendOptions {
   const v = value && typeof value === 'object' ? value as Record<string, unknown> : {};
   return {
-    ...(['liquid', 'liquid51', 'solid', 'solid5'].includes(String(v.model)) ? { model: v.model as ModelKey } : {}),
+    ...(['liquid', 'liquid51', 'plasma', 'solid', 'solid5'].includes(String(v.model)) ? { model: v.model as ModelKey } : {}),
     ...(['low', 'medium', 'high', 'max'].includes(String(v.effort)) ? { effort: v.effort as Effort } : {}),
     ...(typeof v.requestId === 'string' && v.requestId.length <= 120 ? { requestId: v.requestId } : {}),
     mode: 'work',

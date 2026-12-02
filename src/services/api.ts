@@ -543,7 +543,7 @@ class APIService {
   streamMessage(
     message: string,
     chatId: number | undefined,
-    model: 'gas' | 'gas45' | 'liquid' | 'solid' | 'liquid45' | 'liquid51' | 'solid5' | 'fast' | 'pro' | 'ultra' = 'liquid',
+    model: 'gas' | 'gas45' | 'liquid' | 'plasma' | 'solid' | 'liquid45' | 'liquid51' | 'solid5' | 'fast' | 'pro' | 'ultra' = 'liquid',
     language: string = 'en',
     onChunk: (chunk: string) => void,
     onDone: (chatId: number, artifact?: any, msgId?: number) => void,
@@ -594,8 +594,8 @@ class APIService {
         const requestBody = JSON.stringify({
           message, chat_id: chatId, language, files, mode, agent_type: agentType, project_id: projectId ?? undefined,
           // Earlier Liquid generations retain Liquid tier accounting.
-          model: model === 'gas45' ? 'gas' : model === 'liquid45' || model === 'liquid51' ? 'liquid' : model === 'solid5' ? 'solid' : model,
-          model_variant: model === 'gas45' || model === 'liquid45' || model === 'liquid51' || model === 'solid5' ? model : undefined,
+          model: model === 'gas45' ? 'gas' : model === 'liquid45' || model === 'liquid51' || model === 'plasma' ? 'liquid' : model === 'solid5' ? 'solid' : model,
+          model_variant: model === 'gas45' || model === 'liquid45' || model === 'liquid51' || model === 'solid5' || model === 'plasma' ? model : undefined,
           ...userChatPrefs(model),
           // local browser v1: Deiza for desktop runs Work's browser on this computer
           ...(hasLocalBrowser() ? { local_browser: true } : {}),

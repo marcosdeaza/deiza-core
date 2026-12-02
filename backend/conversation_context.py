@@ -127,7 +127,7 @@ def fit_messages(messages, budget):
 
 def chat_silence_timeout(model, liquid55=False, variant=None):
     """Allow the current deep-reasoning engines to finish before silence recovery."""
-    if model in ('solid', 'ultra'):
+    if model in ('solid', 'ultra') or variant == 'plasma':
         return 180
     if liquid55 and model in ('liquid', 'pro') and variant not in ('liquid51', 'liquid45'):
         return 180

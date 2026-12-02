@@ -1423,7 +1423,7 @@ const artifactMarker = latestRaw.indexOf('```artifact');
         const tierLabel = model === 'ultra' || model === 'solid' ? 'Ultra' : (model === 'pro' || model === 'liquid' ? 'Pro' : 'Fast');
         let errMsg: string | null = null;
         if (errKey === 'model_sublimit') {
-          const subName = modelRaw === 'solid5' ? 'Solid 5' : modelRaw === 'ultra' || modelRaw === 'solid' ? solidName() : modelRaw === 'liquid51' ? legacyLiquidName() : modelRaw === 'pro' || modelRaw === 'liquid' ? liquidName()
+          const subName = modelRaw === 'plasma' ? 'Plasma 1.0' : modelRaw === 'solid5' ? 'Solid 5' : modelRaw === 'ultra' || modelRaw === 'solid' ? solidName() : modelRaw === 'liquid51' ? legacyLiquidName() : modelRaw === 'pro' || modelRaw === 'liquid' ? liquidName()
             : modelRaw === 'design' || modelRaw === 'image' ? 'DZ Image' : modelRaw === 'code' ? 'Deiza Code' : model === 'gas45' ? 'Gas 4.5' : gasName();
           errMsg = t('ws.err.sublimit', { model: subName, plan: userPlan, time: fmtLeft(secsLeft) });
         } else if (errKey === 'usage_limit' || err?.includes('429')) {
@@ -1980,7 +1980,7 @@ const artifactMarker = latestRaw.indexOf('```artifact');
       setCurrentChatId(chatId);
       // Restore the model that was last used in this chat
       const savedModel = localStorage.getItem(`deiza_model_${chatId}`) as ModelKey | null;
-      if (savedModel && ['gas', 'gas45', 'liquid', 'solid', 'liquid51', 'solid5'].includes(savedModel)) {
+      if (savedModel && ['gas', 'gas45', 'liquid', 'plasma', 'solid', 'liquid51', 'solid5'].includes(savedModel)) {
         setModelState(savedModel);
       }
       setActiveProjectId(chats.find(c => c.id === chatId)?.project_id ?? null);

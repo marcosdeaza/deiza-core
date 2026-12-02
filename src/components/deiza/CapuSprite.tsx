@@ -12,7 +12,7 @@ interface CapuSpriteProps {
   centered?: boolean;
   /** Model family: gas (small and violet), liquid (the usual Capu) or solid (a bigger cut garnet);
    *  add ':old' for a retired model that can still be used (faded, brows, monocle and cane). */
-  form?: 'gas' | 'liquid' | 'solid' | 'gas:old' | 'liquid:old' | 'solid:old';
+  form?: 'gas' | 'liquid' | 'plasma' | 'solid' | 'gas:old' | 'liquid:old' | 'solid:old';
   className?: string;
   label?: string;
 }

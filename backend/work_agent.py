@@ -739,7 +739,7 @@ def _stream_round(engine, msgs, tools, usage_add, check_stop=None):
     chain, fb = [base], engine.get('fallback')
     # liquid 6 v1: engine-specific request options never leak into a fallback that lacks them
     own = ('extra_body', 'cache_key_prefix', 'system_suffix', 'first_output_deadline', 'work_first_output_deadline',
-           'slow_cooldown', 'effort_map', 'connect_timeout', 'context_window')
+           'slow_cooldown', 'effort_map', 'connect_timeout', 'context_window', 'effort_param')
     while fb:
         nxt = dict({k: v for k, v in base.items() if k not in own}, **{k: v for k, v in fb.items() if k != 'fallback'})
         # Keep an explicit low request; otherwise use the fallback's own effort (K2.5 needs high
@@ -768,6 +768,9 @@ def _stream_round(engine, msgs, tools, usage_add, check_stop=None):
             body['reasoning_effort'] = eng['effort']
         from liquid6_launch import cache_key as _l6_cache_key, first_output_deadline as _l6_deadline, FirstOutputGuard
         body.update(eng.get('extra_body') or {})
+        if eng.get('effort_param') == 'reasoning_config':
+            from plasma_launch import native_effort
+            native_effort(body)
         suffix = eng.get('system_suffix')
         if suffix and messages and messages[0].get('role') == 'system' and isinstance(messages[0].get('content'), str):
             if isinstance(suffix, dict):

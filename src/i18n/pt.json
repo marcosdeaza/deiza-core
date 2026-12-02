@@ -420,6 +420,8 @@
   "model.gas.detail": "Respostas diretas no momento. Ideal para perguntas rápidas e tarefas leves.",
   "model.liquid.tag": "Equilibrado · Agêntico",
   "model.liquid.detail": "O modelo para quase tudo: rápido, versátil e com pesquisa web metódica.",
+  "model.plasma.tag": "Eficiência extrema · 1M",
+  "model.plasma.detail": "Entre Liquid e Solid: trabalho longo e cuidadoso sem desperdiçar cota. Escrita, design e código com ofício.",
   "model.solid.tag": "O mais capaz · Metódico",
   "model.solid.detail": "Entende o problema inteiro antes de responder. Para programação, pesquisa, análises complexas e arquitetura.",
   "model.liquid45.tag": "Geração anterior",

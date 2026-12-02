@@ -446,6 +446,20 @@ def build_base_prompt(old_prompt: str, language: str, model_key: str, variant: s
     if gas55:
         tier_prompt = tier_prompt.replace('Gas 4.5', 'GAS 5.5')
         tier_prompt += '\nGas 4.5 sigue disponible como generación anterior con model_variant=gas45.'
+    # plasma 1.0 v1: Plasma 1.0 rides the Liquid tier prompt with its own identity
+    from plasma_launch import plasma_enabled as _plasma_on
+    if variant == 'plasma':
+        tier_prompt = (tier_prompt.replace('Deiza ' + liquid, 'Deiza Plasma 1.0')
+            .replace('el modelo principal de Deiza: equilibrio entre calidad, profundidad y rapidez para cualquier tarea.',
+                     'el modelo de eficiencia extrema de Deiza, entre Liquid y Solid: trabajo largo y cuidado sin derrochar, con oficio en escritura, diseño y código, y una ventana de 1M tokens.')
+            .replace("Deiza's main model: a balance of quality, depth and speed for any task.",
+                     "Deiza's extreme-efficiency model, between Liquid and Solid: long, careful work without waste, with craft in writing, design and code, and a 1M-token window.")
+            .replace('el modelo principal de Deiza, de DeizaLab', 'el modelo de eficiencia extrema de Deiza, de DeizaLab')
+            .replace("Deiza's main model, from DeizaLab", "Deiza's extreme-efficiency model, from DeizaLab"))
+    if _plasma_on():
+        release += '\n' + ('Plasma 1.0 ya está disponible en el chat, Work, Deiza Code y la API: el modelo de eficiencia extrema, entre Liquid y Solid, con ventana de 1M tokens. Menciónalo solo si el usuario pregunta.'
+                            if lang == 'es' else
+                            'Plasma 1.0 is now available in chat, Work, Deiza Code and the API: the extreme-efficiency model, between Liquid and Solid, with a 1M-token window. Mention it only if the user asks.')
     parts = [core, tier_prompt + '\n' + release]
     for t in topics(message, history_text, has_files):
         parts.append(MODULES[lang][t])

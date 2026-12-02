@@ -292,6 +292,18 @@ const Capu = (function () {
     [2, 10, 'y'], [3, 11, 'Y'], [3, 12, 'y'], [4, 13, 'y'], [5, 14, 'y'],
   ];
 
+  // Plasma's sky: stars on the block and a small spiral galaxy on the belly (relative to the block's corner)
+  const PLASMA_SKY = [
+    [2, 1, 'n'], [12, 0, 'N'], [7, 2, 'n'], [14, 3, 'n'], [1, 6, 'N'], [6, 8, 'n'],
+    [2, 9, 'm'], [3, 10, 'm'], [2, 11, 'm'],
+    [10, 8, 'm'], [11, 8, 'm'], [12, 8, 'm'],
+    [9, 9, 'm'], [13, 9, 'm'],
+    [9, 10, 'm'], [11, 10, 'P'], [12, 10, 'n'], [13, 10, 'm'],
+    [10, 11, 'P'], [11, 11, 'P'], [12, 11, 'm'], [8, 11, 'm'],
+  ];
+  // the ring's ends, outside the block (dj relative to the ring's row): tilted, higher on the left
+  const PLASMA_RING_ENDS = [[-4, -2, 'I'], [-3, -2, 'b'], [-2, -1, 'b'], [-1, -1, 'b'], [16, 0, 'b'], [17, 0, 'b'], [18, -1, 'b'], [19, -1, 'I']];
+
   const FORMS = {
     liquid: { name: 'liquid', w: 16, bh: 14, th: 4, eyeY: 8, eyeL: 4, notch: 6, legW: 2, side: 1 },
     gas: {
@@ -315,6 +327,28 @@ const Capu = (function () {
         for (const [i, j, c] of SOLID_VEINS) if (j < this.bh - sq && at(g, x0 + i, bt + j) === 'X') put(g, x0 + i, bt + j, c);
       },
     },
+    plasma: {
+      // Plasma 1.0 (2-dic-2026): Capu hecho de espacio profundo. Cuerpo índigo con estrellas, una galaxia
+      // espiral en la barriga (nebulosa violeta y núcleo de plasma) y un anillo inclinado con su luna.
+      name: 'plasma', w: 16, bh: 14, th: 4, eyeY: 8, eyeL: 4, notch: 6, legW: 2, side: 1,
+      pal: {
+        X: '#3B3486', x: '#29235F', R: '#FFD1F4', r: '#FF7AD9', q: '#B04FD1',
+        m: '#7B4FD0', P: '#FF6FD1', n: '#FFFFFF', N: '#9BE7FF', b: '#8FD3FF', I: '#4F8FC2',
+      },
+      decor(g, x0, y0, bt, sq, top) {
+        const lim = this.bh - sq;
+        const on = (i, j, c) => { if (j < lim && at(g, x0 + i, bt + j) === 'X') put(g, x0 + i, bt + j, c); };
+        const out = (i, j, c) => { if (!at(g, x0 + i, bt + j)) put(g, x0 + i, bt + j, c); };
+        for (const [i, j, c] of PLASMA_SKY) on(i, j, c);
+        const ring = Math.min(12, lim - 2);
+        for (let i = 0; i < this.w; i++) if (at(g, x0 + i, bt + ring)) put(g, x0 + i, bt + ring, i === 0 || i === this.w - 1 ? 'I' : 'b');
+        for (const [i, dj, c] of PLASMA_RING_ENDS) out(i, ring + dj, c);
+        // the moon orbits: right of the ring at rest, left when Capu twitches
+        const moon = top === 'twitch' ? [[-6, ring - 4, 'n'], [-7, ring - 4, 'N'], [-6, ring - 3, 'N']]
+          : [[this.w + 4, ring - 4, 'n'], [this.w + 5, ring - 4, 'N'], [this.w + 4, ring - 3, 'N']];
+        for (const [i, j, c] of moon) out(i, j, c);
+      },
+    },
   };
   for (const f of Object.values(FORMS)) {
     const x0 = 24 - f.w / 2;
@@ -336,6 +370,7 @@ const Capu = (function () {
     liquid: { X: '#B0646C', x: '#8A4C54' },
     gas: { X: '#A08ABA', x: '#7D6898' },
     solid: { X: '#9A4852', x: '#72343E', F: '#B26570' },
+    plasma: { X: '#5A5480', x: '#433E66' },
   };
   const CANE = ['.cc', 'c.C', 'c.C', '..C', '..C', '..C', '..C', '..C', '..C', '..C', '..C'];
   let F = FORMS.liquid;
@@ -343,7 +378,7 @@ const Capu = (function () {
   let OLD = false;
   let FN = 'liquid';      // full name of the form being drawn ('gas', 'solid:old'…)
   let FPREV = 'liquid';   // the form it comes from (evolve)
-  /** 'gas' | 'liquid' | 'solid', optionally with ':old'; anything else is 'liquid'. */
+  /** 'gas' | 'liquid' | 'plasma' | 'solid', optionally with ':old'; anything else is 'liquid'. */
   function formName(name) {
     const [base, age] = String(name || '').split(':');
     return (FORMS[base] ? base : 'liquid') + (age === 'old' ? ':old' : '');
@@ -362,7 +397,7 @@ const Capu = (function () {
    *  opts.legacy (a retired model that can still be used) → the same form in ':old' mode. */
   function formFor(model, opts) {
     const m = String(model || '').toLowerCase();
-    const base = /gas/.test(m) ? 'gas' : /solid/.test(m) ? 'solid' : 'liquid';
+    const base = /gas/.test(m) ? 'gas' : /solid/.test(m) ? 'solid' : /plasma/.test(m) ? 'plasma' : 'liquid';
     return opts && opts.legacy ? `${base}:old` : base;
   }
   // white droopy eyebrows, a gold monocle with its chain on the right eye (after the eye holes)

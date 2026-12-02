@@ -420,6 +420,8 @@
   "model.gas.detail": "순식간에 직접적인 답변. 빠른 질문과 가벼운 작업에 이상적입니다.",
   "model.liquid.tag": "균형 · 에이전틱",
   "model.liquid.detail": "거의 모든 일에 쓰는 모델. 빠르고 다재다능하며 체계적인 웹 검색을 갖췄습니다.",
+  "model.plasma.tag": "극한의 효율 · 1M",
+  "model.plasma.detail": "Liquid와 Solid 사이: 한도를 낭비하지 않고 길고 꼼꼼하게 작업합니다. 글, 디자인, 코드를 장인정신으로.",
   "model.solid.tag": "가장 뛰어난 · 체계적",
   "model.solid.detail": "답하기 전에 문제 전체를 이해합니다. 프로그래밍, 리서치, 복잡한 분석과 아키텍처에.",
   "model.liquid45.tag": "이전 세대",

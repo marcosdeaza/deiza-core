@@ -420,6 +420,8 @@
   "model.gas.detail": "Direct answers in an instant. Ideal for quick questions and light tasks.",
   "model.liquid.tag": "Balanced · Agentic",
   "model.liquid.detail": "The model for almost everything: fast, versatile and with methodical web search.",
+  "model.plasma.tag": "Extreme efficiency · 1M",
+  "model.plasma.detail": "Between Liquid and Solid: long, careful work without burning quota. Writing, design and code with craft.",
   "model.solid.tag": "Most capable · Methodical",
   "model.solid.detail": "Understands the whole problem before answering. For coding, research, complex analysis and architecture.",
   "cl.search": "Search conversations",

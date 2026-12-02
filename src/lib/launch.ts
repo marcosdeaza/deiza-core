@@ -42,6 +42,12 @@ export const LIQUID6_NEW_UNTIL = '2026-12-04T00:00:00+01:00';
 export const liquid6Live = (now = Date.now()): boolean => now >= Date.parse(LIQUID6_AT);
 export const liquid6NewActive = (): boolean => liquid6Live() && Date.now() < Date.parse(LIQUID6_NEW_UNTIL);
 
+/** Plasma 1.0 (2-dic-2026): between Liquid and Solid, live everywhere from launch. The "Nuevo" badge lasts three weeks. */
+export const PLASMA_AT = '2026-12-02T00:00:00+01:00';
+export const PLASMA_NEW_UNTIL = '2026-12-23T23:59:59+01:00';
+export const plasmaLive = (now = Date.now()): boolean => now >= Date.parse(PLASMA_AT);
+export const plasmaNewActive = (): boolean => plasmaLive() && Date.now() < Date.parse(PLASMA_NEW_UNTIL);
+
 /** Solid 5.5 launches on paid plans (Friend, Signet) the day the announcement goes out: 7 Nov 2026, Madrid time. */
 export const SOLID55_AT = '2026-11-07T00:00:00+01:00';
 export const SOLID55_LAUNCH_UNTIL = '2026-11-30T23:59:59+01:00';

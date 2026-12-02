@@ -101,6 +101,9 @@ MODEL_TOKEN_MULTIPLIER = {
     # Liquid 6 (13-nov-2026): a quarter cheaper per unit than Liquid 5.5 ('pro', 1). Its engine spends ~1.2x the
     # units of Liquid 5.5 per message (it reasons before writing), so a message ends up ~8 % cheaper in quota.
     'pro6':    {'free': 1.5, 'friend': 0.75, 'signet': 0.75},
+    # Plasma 1.0 (2-dic-2026): its engine costs about a third of Liquid 6's per token but writes more,
+    # so a message lands near Liquid 6. Same multiplier as Liquid 6.
+    'plasma':  {'free': 1.5, 'friend': 0.75, 'signet': 0.75},
     'design': {'free': 1,   'friend': 1,    'signet': 1},
     'image':  {'free': 1,   'friend': 1,    'signet': 1},
     'code':   {'free': 2,   'friend': 1,    'signet': 1},
@@ -140,6 +143,12 @@ def billing_model(model, variant=None, upstream=None):
     (variant 'solid5') and every other tier keep theirs. `upstream` is the engine for Code/API calls."""
     if variant == 'free51':
         return 'gratis'   # plans v4: Free mode has its own bucket
+    if variant == 'plasma':
+        return 'plasma'   # plasma 1.0 v1
+    if upstream is not None:
+        from plasma_launch import plasma_model
+        if upstream == plasma_model():
+            return 'plasma'
     if model in ('ultra', 'solid') and variant != 'solid5':
         import os
         from solid55_launch import solid55_enabled

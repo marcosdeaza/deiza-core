@@ -420,6 +420,8 @@
   "model.gas.detail": "即刻给出直接答案。适合快速提问和轻量任务。",
   "model.liquid.tag": "均衡 · 代理式",
   "model.liquid.detail": "几乎适用于一切的模型：快速、多面，并具备有条理的网络搜索。",
+  "model.plasma.tag": "极致效率 · 1M",
+  "model.plasma.detail": "介于 Liquid 与 Solid 之间：长时间细致工作而不浪费额度。写作、设计与代码皆见匠心。",
   "model.solid.tag": "能力最强 · 有条不紊",
   "model.solid.detail": "先理解整个问题再作答。适合编程、研究、复杂分析和架构设计。",
   "model.liquid45.tag": "上一代",

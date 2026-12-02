@@ -360,12 +360,12 @@ export default function Download() {
                   En la terminal te recibe al abrir y saluda con <code className="font-mono text-foreground/90">/capu</code>. En la app de escritorio vive de pie sobre la barra de escritura: pasea, se toma su café, reacciona a lo que haces y, si pasas a Omnisciente, se transforma en Super Saiyan unos segundos.
                 </p>
                 <p className="font-body text-[13px] text-muted-foreground/80">
-                  Y cambia con el modelo: con Gas es pequeño y violeta, con Liquid es el de siempre y con Solid es un granate tallado, más grande y con vetas de oro. Al cambiar de modelo evoluciona delante de ti. Con los modelos anteriores que aún puedes usar, como Gas 4.5 o Liquid 5.1, sale en modo abuelo: bastón, monóculo y cejas blancas.
+                  Y cambia con el modelo: con Gas es pequeño y violeta, con Liquid es el de siempre, con Plasma es un trozo de espacio profundo con estrellas, una galaxia en la barriga y un anillo con su luna, y con Solid es un granate tallado, más grande y con vetas de oro. Al cambiar de modelo evoluciona delante de ti. Con los modelos anteriores que aún puedes usar, como Gas 4.5 o Liquid 5.1, sale en modo abuelo: bastón, monóculo y cejas blancas.
                 </p>
               </div>
             </div>
-            <div className="mt-8 grid grid-cols-3 gap-3">
-              {([['gas', 'Gas', 'Pequeño y ligero'], ['liquid', 'Liquid', 'El de siempre'], ['solid', 'Solid', 'Granate tallado']] as ['gas' | 'liquid' | 'solid', string, string][]).map(([form, name, note]) => (
+            <div className="mt-8 grid grid-cols-2 sm:grid-cols-4 gap-3">
+              {([['gas', 'Gas', 'Pequeño y ligero'], ['liquid', 'Liquid', 'El de siempre'], ['plasma', 'Plasma', 'Espacio profundo'], ['solid', 'Solid', 'Granate tallado']] as ['gas' | 'liquid' | 'plasma' | 'solid', string, string][]).map(([form, name, note]) => (
                 <figure key={form} className="rounded-2xl bg-muted/35 px-2 pt-4 pb-3 flex flex-col items-center gap-2">
                   <div className="h-24 flex items-end justify-center"><CapuSprite scene="idle" form={form} px={3} label={`Capu de ${name}`} /></div>
                   <figcaption className="text-center leading-tight">

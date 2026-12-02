@@ -60,11 +60,11 @@ const COPY = {
     plans: {
       free: { name: 'Free', summary: 'Para usar Deiza a diario sin pagar: preguntas, resúmenes, correos y estudio con Liquid 5.1. Cuando quieras más, activa una semana de prueba con todos los modelos.', who: 'Para el día a día, sin pagar', features: [
         'Liquid 5.1 con mucho uso',
-        'Una semana de prueba con Gas 5.5, Liquid 6, imágenes y Deiza Code, sin tarjeta',
+        'Una semana de prueba con Gas 5.5, Liquid 6, Plasma 1.0, imágenes y Deiza Code, sin tarjeta',
         'Búsqueda web, voz y Skills',
         '1 proyecto con 5 archivos'] },
       friend: { name: 'Friend', summary: 'Para estudiantes y uso personal. Todo desbloqueado (Solid, imágenes, Code y la API) con un cupo pensado para el día a día. Si lo usas muchas horas seguidas, se te puede quedar corto.', who: 'Para el día a día', features: [
-        'Todos los modelos, también Solid 5.5',
+        'Todos los modelos, también Plasma 1.0 y Solid 5.5',
         '~20 imágenes por ventana y edición de fotos',
         'Deiza Code, Work y la API',
         '10 proyectos con 30 archivos'] },
@@ -118,7 +118,7 @@ const COPY = {
     membersOf: (u: number, s: number) => `${u} de ${s} personas`, remove: 'Quitar', leave: 'Salir del equipo', owner: 'Administrador',
     faq: 'Preguntas frecuentes',
     faqs: [
-      ['¿Cómo funciona la semana de prueba?', 'Si estás en Free, puedes activar una vez una semana con Gas 5.5, Liquid 6, imágenes y Deiza Code. No pide tarjeta. Pasados 7 días vuelves a Free sin hacer nada y sin ningún cobro.'],
+      ['¿Cómo funciona la semana de prueba?', 'Si estás en Free, puedes activar una vez una semana con Gas 5.5, Liquid 6, Plasma 1.0, imágenes y Deiza Code. No pide tarjeta. Pasados 7 días vuelves a Free sin hacer nada y sin ningún cobro.'],
       ['¿Hay permanencia?', 'No. Es una suscripción mensual o anual que se renueva sola hasta que la canceles desde «Gestionar suscripción». Si cancelas, el plan sigue activo hasta el final del periodo que ya pagaste y no se vuelve a cobrar.'],
       ['¿Qué pasa si cambio de plan?', 'Si subes de plan, solo pagas la diferencia proporcional de lo que queda del periodo y el nuevo límite se aplica al momento.'],
       ['¿Cómo se mide el uso?', 'Cada respuesta cuenta lo que cuesta de verdad: lo que lee el modelo, lo que escribe y lo que razona. Gas cuenta menos y Solid más. Hay una ventana que vuelve a cero 5 horas después de tu primer mensaje y un tope semanal que se reinicia entero cada 7 días.'],
@@ -144,7 +144,7 @@ const COPY = {
     plans: {
       free: { name: 'Free', summary: 'To use Deiza every day without paying: questions, summaries, emails and study with Liquid 5.1. When you want more, turn on a trial week with every model.', who: 'For everyday use, at no cost', features: [
         'Liquid 5.1 with plenty of usage',
-        'A trial week with Gas 5.5, Liquid 6, images and Deiza Code, no card',
+        'A trial week with Gas 5.5, Liquid 6, Plasma 1.0, images and Deiza Code, no card',
         'Web search, voice and Skills',
         '1 project with 5 files'] },
       friend: { name: 'Friend', summary: 'For students and personal use. Everything unlocked (Solid, images, Code and the API) with an allowance sized for everyday use. If you use it for hours on end, it may fall short.', who: 'For everyday use', features: [
@@ -202,7 +202,7 @@ const COPY = {
     membersOf: (u: number, s: number) => `${u} of ${s} people`, remove: 'Remove', leave: 'Leave team', owner: 'Admin',
     faq: 'Questions',
     faqs: [
-      ['How does the trial week work?', 'On Free you can turn on, once, a week with Gas 5.5, Liquid 6, images and Deiza Code. No card needed. After 7 days you go back to Free with nothing to do and no charge.'],
+      ['How does the trial week work?', 'On Free you can turn on, once, a week with Gas 5.5, Liquid 6, Plasma 1.0, images and Deiza Code. No card needed. After 7 days you go back to Free with nothing to do and no charge.'],
       ['Is there a commitment?', 'No. It is a monthly or yearly subscription that renews until you cancel it from “Manage subscription”. If you cancel, the plan stays active until the end of the period you already paid and you are not charged again.'],
       ['What happens if I change plans?', 'When you upgrade you only pay the prorated difference for the rest of the period, and the new limit applies right away.'],
       ['How is usage measured?', 'Every answer counts what it really costs: what the model reads, writes and reasons. Gas counts less and Solid more. A window resets 5 hours after your first message and a weekly cap resets in full every 7 days.'],
